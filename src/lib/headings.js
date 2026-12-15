@@ -11,11 +11,15 @@ export function extractHeadings(editor) {
   return result
 }
 
-/** 按当前 DOM 顺序跳转到第 index 个标题（不依赖持久 id，永不失效） */
+/** 大纲与跳转使用同一份非空标题列表，避免空标题导致位置错位。 */
 export function scrollToHeadingByIndex(editor, index) {
-  const nodes = editor?.view?.dom?.querySelectorAll('h1, h2, h3, h4, h5, h6')
-  const el = nodes?.[index]
+  const heading = extractHeadings(editor)[index]
+  const el = heading && editor?.view?.nodeDOM(heading.pos)
   if (!el) return
+
+  editor.commands.setTextSelection(heading.pos + 1)
+  // ProseMirror focuses without scrolling; the chapter scroll below owns the viewport.
+  editor.view.focus()
 
   const canvas = el.closest('.canvas') || document.querySelector('.canvas')
   if (canvas) {
@@ -27,9 +31,6 @@ export function scrollToHeadingByIndex(editor, index) {
     el.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
-  // 同步选区，不调用 focus()，避免编辑器重新改写滚动位置。
-  const pos = editor.view.posAtDOM(el, 0)
-  if (pos != null) editor.commands.setTextSelection(pos)
 }
 
 /**
@@ -55,4 +56,20 @@ export function setHeadingsLevel(editor, indexes, level) {
     }
   }
   view.dispatch(tr.scrollIntoView())
+}
+
+/** Plain chapter text, including nested sections, without changing selection. */
+export function chapterRange(editor, index) {
+  if (!editor?.state?.doc) throw new Error('文档尚未加载')
+  const headings = extractHeadings(editor)
+  const heading = headings[index]
+  if (!heading) throw new Error('标题已发生变化，请重新选择')
+  const next = headings.slice(index + 1).find(item => item.level <= heading.level)
+  return { from: heading.pos, to: next?.pos ?? editor.state.doc.content.size }
+}
+
+export function chapterText(editor, index) {
+  const { from, to } = chapterRange(editor, index)
+  return editor.state.doc.textBetween(from, to, '\n\n', node =>
+    node.type.name === 'hardBreak' ? '\n' : node.attrs.alt || '')
 }

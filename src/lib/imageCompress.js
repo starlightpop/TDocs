@@ -149,8 +149,8 @@ export function resolveTdocsImages(html, lookup) {
   if (!html || typeof lookup !== 'function') return html
   return String(html).replace(/<img\b([^>]*?)>/g, (full, attrs) => {
     const idMatch = /\bdata-tdocs-img="([^"]+)"/.exec(attrs)
-    if (!idMatch) return full
     const srcMatch = /\bsrc="([^"]*)"/.exec(attrs)
+    if (!idMatch && !srcMatch?.[1].startsWith('tdocs://img/')) return full
     const lookupId = srcMatch && srcMatch[1].startsWith('tdocs://img/')
       ? srcMatch[1].slice('tdocs://img/'.length)
       : idMatch[1]

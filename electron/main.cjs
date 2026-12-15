@@ -1,9 +1,11 @@
 // TDocs 桌面端主进程（Electron）
-const { app, BrowserWindow, Menu, shell, ipcMain, dialog, clipboard } = require('electron')
+const { app, BrowserWindow, Menu, shell, ipcMain, dialog, clipboard, systemPreferences, nativeTheme } = require('electron')
 const fs = require('fs')
 const path = require('path')
 const { runCode } = require('./code-runner.cjs')
 const { checkForUpdates, downloadUpdate, applyMacUpdate, applyWinUpdate } = require('./updater.cjs')
+const { DocumentFiles, userError, supported, markdown, digest } = require('./document-files.cjs')
+const { DocumentLibrary } = require('./document-library.cjs')
 
 // 测试/开发隔离：--tdocs-test 或 TDOCS_USER_DATA 时使用独立数据目录，
 // localStorage / IndexedDB 与正式版完全隔离——自动化测试绝不触碰真实文档。
@@ -17,6 +19,61 @@ if (process.argv.includes('--tdocs-test') || process.env.TDOCS_USER_DATA) {
 }
 
 const isMac = process.platform === 'darwin'
+const mainWindows = new Set()
+const documentFiles = new DocumentFiles(path.join(app.getPath('userData'), 'opened-files.json'))
+function canonicalDirectory(target) {
+  const remaining = []
+  while (!fs.existsSync(target)) { remaining.unshift(path.basename(target)); target = path.dirname(target) }
+  return path.join(fs.realpathSync(target), ...remaining)
+}
+const libraryDirectory = canonicalDirectory(path.join(
+  process.argv.includes('--tdocs-test') || process.env.TDOCS_USER_DATA ? app.getPath('userData') : app.getPath('documents'),
+  process.argv.includes('--tdocs-test') || process.env.TDOCS_USER_DATA ? 'Documents' : 'TDocs',
+))
+const documentLibrary = new DocumentLibrary({ directory: libraryDirectory,
+  indexPath: path.join(app.getPath('userData'), 'document-library.json'), files: documentFiles,
+  trash: (file) => shell.trashItem(file),
+})
+const openDocumentPaths = async (paths) => documentLibrary.identify(await documentFiles.open(paths))
+const pendingFileEvents = []
+function focusDocumentWindow() {
+  if (!app.isReady()) return
+  if (mainWindows.size === 0) createWindow()
+  const win = [...mainWindows][0]
+  if (win.isMinimized()) win.restore()
+  win.show()
+  win.focus()
+  return win
+}
+function queueFileEvent(event) {
+  pendingFileEvents.push(event)
+  const win = focusDocumentWindow()
+  if (win) win.webContents.send('file-events-pending')
+}
+// macOS delivers this event before ready when a document launches the app.
+app.on('open-file', (event, filePath) => {
+  event.preventDefault()
+  queueFileEvent({ kind: 'paths', paths: [filePath] })
+})
+const argumentFiles = (argv) => argv.filter((arg) => typeof arg === 'string' && path.isAbsolute(arg) && supported.test(arg))
+const initialFiles = argumentFiles(process.argv.slice(1))
+if (initialFiles.length) pendingFileEvents.push({ kind: 'paths', paths: initialFiles })
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) app.quit()
+app.on('second-instance', (_event, argv) => {
+  const paths = argumentFiles(argv)
+  if (paths.length) queueFileEvent({ kind: 'paths', paths })
+  else focusDocumentWindow()
+})
+
+function logLifecycle(message) {
+  try {
+    const file = path.join(app.getPath('userData'), 'stability.log')
+    if (fs.existsSync(file) && fs.statSync(file).size > 256 * 1024) fs.renameSync(file, file + '.previous')
+    fs.appendFileSync(file, `${new Date().toISOString()} ${message}\n`)
+  } catch { /* A full disk must not crash the app. */ }
+}
+
 
 /** 导出用完整 HTML 文档（带基础排版样式） */
 function buildHtmlDoc(title, html) {
@@ -44,6 +101,7 @@ ${html}
 
 function createWindow() {
   const win = new BrowserWindow({
+    name: 'main',
     width: 1280,
     height: 860,
     minWidth: 900,
@@ -56,7 +114,8 @@ function createWindow() {
           trafficLightPosition: { x: 16, y: 20 },
         }
       : {}),
-    backgroundColor: '#f5f6f8',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#16191f' : '#f5f6f8',
+    windowStatePersistence: true,
     show: false,
     webPreferences: {
       contextIsolation: true,
@@ -65,7 +124,36 @@ function createWindow() {
     },
   })
 
+  mainWindows.add(win)
+  win.on('closed', () => mainWindows.delete(win))
   win.once('ready-to-show', () => win.show())
+  win.webContents.on('will-prevent-unload', () => {
+    dialog.showMessageBox(win, {
+      type: 'warning', title: '文档尚未保存',
+      message: '还有内容未保存，请等待保存完成，或返回文档重试保存。',
+      buttons: ['返回文档'],
+    }).catch(() => {})
+  })
+  let recovering = false
+  win.webContents.on('render-process-gone', async (_event, details) => {
+    logLifecycle(`renderer-gone reason=${details.reason} exitCode=${details.exitCode}`)
+    if (details.reason === 'clean-exit' || recovering || win.isDestroyed()) return
+    recovering = true
+    try {
+      const result = await dialog.showMessageBox(win, {
+        type: 'error', title: '恢复文档窗口',
+        message: '文档窗口意外停止。重新打开将读取已保存的本地文档。',
+        buttons: ['重新打开', '稍后处理'], defaultId: 0, cancelId: 1,
+      })
+      if (result.response === 0 && !win.isDestroyed()) win.reload()
+    } catch (error) {
+      logLifecycle(`recovery-dialog-failed code=${error.code || 'unknown'}`)
+    } finally { recovering = false }
+  })
+  win.on('unresponsive', () => logLifecycle('window-unresponsive'))
+  win.webContents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
+    if (isMainFrame) logLifecycle(`main-load-failed code=${code}`)
+  })
   // 调试：将渲染进程 console / 错误 / 失败请求转发到主进程 stderr 和文件，
   // 启动时设置 TDOCS_DEBUG=1 即可生效。不影响生产用户。
   if (process.env.TDOCS_DEBUG) {
@@ -76,7 +164,7 @@ function createWindow() {
       process.stderr.write(line + '\n')
     }
     append(`[startup] TDocs ${app.getVersion()} pid=${process.pid} electron=${process.versions.electron} platform=${process.platform}`)
-    win.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+    win.webContents.on('console-message', (_event, { level, message, lineNumber: line, sourceId }) => {
       const tag = ['VERBOSE', 'INFO', 'WARN', 'ERROR'][level] || 'LOG'
       append(`[renderer:${tag}] ${message} (${sourceId}:${line})`)
     })
@@ -88,16 +176,18 @@ function createWindow() {
   // 标记平台，供 CSS 针对 macOS 隐藏标题栏布局做适配（红绿灯避让 / 拖动区域）
   win.webContents.on('did-finish-load', () => {
     if (isMac) {
-      win.webContents.executeJavaScript(`document.documentElement.classList.add('platform-mac')`)
+      win.webContents.executeJavaScript(`document.documentElement.classList.add('platform-mac')`).catch(() => {})
     }
   })
-  win.loadFile(path.join(__dirname, '../dist/index.html'))
+  win.loadFile(path.join(__dirname, '../dist/index.html')).catch((error) => logLifecycle(`load-error code=${error.code || 'unknown'}`))
 
   // 外部链接用系统浏览器打开
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('http')) shell.openExternal(url)
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {})
     return { action: 'deny' }
   })
+
+  win.webContents.on('will-navigate', (event) => event.preventDefault())
 
   // 编辑器使用应用内中文菜单；普通输入框使用中文原生菜单。
   win.webContents.on('context-menu', async (_event, params) => {
@@ -138,9 +228,20 @@ function createWindow() {
 
 // ---------- IPC：拖出导出 + PDF ----------
 function registerIpc() {
+  ipcMain.handle('system-theme', () => nativeTheme.shouldUseDarkColors)
+  nativeTheme.on('updated', () => {
+    for (const win of mainWindows) {
+      if (!win.isDestroyed()) win.webContents.send('system-theme-changed', nativeTheme.shouldUseDarkColors)
+    }
+  })
   ipcMain.handle('run-code', async (_event, payload) => runCode(payload))
   ipcMain.handle('clipboard-read-text', () => clipboard.readText())
-  ipcMain.handle('clipboard-read-html', () => clipboard.readHTML())
+  ipcMain.handle('clipboard-read-html', async () => {
+    for (const item of await clipboard.read()) {
+      if (item.types.includes('text/html')) return (await item.getType('text/html')).text()
+    }
+    return ''
+  })
   // 自更新：检查 / 下载 / 应用
   ipcMain.handle('update-check', async () => {
     try {
@@ -156,7 +257,7 @@ function registerIpc() {
       for (const win of BrowserWindow.getAllWindows()) {
         win.webContents.send('update-progress', { percent })
       }
-    })
+    }, info.digest)
     return { ...info, filePath }
   })
   ipcMain.handle('update-apply', async (_event, filePath) => {
@@ -169,6 +270,11 @@ function registerIpc() {
   ipcMain.handle('toggle-maximize', (event) => {
     const win = BrowserWindow.fromWebContents(event.sender)
     if (!win) return false
+    if (isMac) {
+      const action = systemPreferences.getUserDefault('AppleActionOnDoubleClick', 'string')
+      if (action === 'None') return win.isMaximized()
+      if (action === 'Minimize') { win.minimize(); return false }
+    }
     if (win.isMaximized()) win.unmaximize()
     else win.maximize()
     return win.isMaximized()
@@ -205,23 +311,87 @@ function registerIpc() {
     }
   })
 
-  // 打开本地文件（系统对话框）：返回 [{name, content}]
-  ipcMain.handle('open-files', async () => {
-    const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0]
-    if (!win) return []
-    const res = await dialog.showOpenDialog(win, {
-      title: '打开文档',
-      properties: ['openFile', 'multiSelections'],
-      filters: [{ name: '文档', extensions: ['md', 'markdown', 'txt', 'html', 'htm'] }],
-    })
-    if (res.canceled || !res.filePaths?.length) return []
-    const out = []
-    for (const p of res.filePaths) {
-      try {
-        out.push({ name: path.basename(p), content: await fs.promises.readFile(p, 'utf8') })
-      } catch { /* 跳过不可读文件 */ }
+  ipcMain.handle('take-file-events', async () => {
+    const events = pendingFileEvents.splice(0)
+    const results = []
+    for (const event of events) {
+      results.push(event.kind === 'paths' ? { kind: 'files', ...await openDocumentPaths(event.paths) } : event)
     }
-    return out
+    return results
+  })
+  ipcMain.handle('open-files', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    const res = await dialog.showOpenDialog(win, {
+      title: '打开本机文档',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Markdown 与文本文档', extensions: ['md', 'markdown', 'mdown', 'txt', 'html', 'htm'] }],
+    })
+    return res.canceled ? { files: [], errors: [] } : openDocumentPaths(res.filePaths)
+  })
+  ipcMain.handle('open-dropped-files', (_event, paths) => openDocumentPaths(paths))
+  ipcMain.handle('sync-document-library', (_event, documents, groups) => documentLibrary.sync(documents, groups))
+  ipcMain.handle('open-library-group', async (_event, id) => {
+    const result = await documentLibrary.inspectGroup(id)
+    if (!result.ok) return result
+    const error = await shell.openPath(result.directory)
+    return error ? { ok: false, error } : result
+  })
+  ipcMain.handle('read-library-document', (_event, id) => documentLibrary.inspect(id))
+  ipcMain.handle('remove-library-document', (_event, id) => documentLibrary.remove(id))
+  ipcMain.handle('reveal-library-document', async (_event, id) => {
+    const result = await documentLibrary.inspect(id)
+    if (result.ok) shell.showItemInFolder(result.file.filePath)
+    return result
+  })
+  ipcMain.handle('refresh-file', (_event, filePath) => documentFiles.open([filePath], { knownOnly: true }))
+  ipcMain.handle('confirm-file-reload', async (event) => {
+    const result = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
+      type: 'question', title: '重新读取文件', message: '用磁盘内容替换当前草稿？',
+      detail: '当前草稿有尚未写回文件的修改。需要保留时，请先选择“另存为”。',
+      buttons: ['保留草稿', '重新读取'], defaultId: 0, cancelId: 0,
+    })
+    return result.response === 1
+  })
+  ipcMain.handle('save-markdown-file', (_event, payload) => documentFiles.save(payload || {}))
+  ipcMain.handle('save-markdown-as', async (event, payload = {}) => {
+    try {
+      const win = BrowserWindow.fromWebContents(event.sender)
+      const title = String(payload.title || '未命名').replace(/[\\/:*?"<>|]/g, '_').slice(0, 100)
+      const result = await dialog.showSaveDialog(win, {
+        title: '另存为 Markdown 文件',
+        defaultPath: payload.filePath || `${title}.md`,
+        filters: [{ name: 'Markdown', extensions: ['md', 'markdown', 'mdown'] }],
+        properties: ['createDirectory', 'showOverwriteConfirmation'],
+      })
+      if (result.canceled || !result.filePath) return { canceled: true }
+      let filePath = path.resolve(result.filePath)
+      if (!markdown.test(filePath)) filePath += '.md'
+      // Resolve the parent, but don't replace a target symlink behind the user.
+      filePath = path.join(await fs.promises.realpath(path.dirname(filePath)), path.basename(filePath))
+      if (payload.otherOpenPaths?.includes(filePath)) return { ok: false, error: '该文件已在 TDocs 中打开。请切换到该文档保存，或选择另一文件名。' }
+      let revision = null
+      if (filePath === payload.filePath) revision = payload.revision
+      else {
+        try {
+          if ((await fs.promises.stat(filePath)).size > 8 * 1024 * 1024) return { ok: false, error: '目标文件超过 8 MB，请选择另一文件名。' }
+          revision = digest(await fs.promises.readFile(filePath))
+        }
+        catch (error) { if (error.code !== 'ENOENT') throw error }
+      }
+      return await documentFiles.save({ filePath, revision, content: payload.content }, { saveAs: true })
+    } catch (error) { return userError(error) }
+  })
+  ipcMain.handle('reveal-document-file', async (_event, filePath) => {
+    try {
+      await documentFiles.checkKnown(filePath)
+      shell.showItemInFolder(filePath)
+      return { ok: true }
+    } catch (error) { return userError(error) }
+  })
+  ipcMain.handle('open-data-folder', async () => {
+    await fs.promises.mkdir(libraryDirectory, { recursive: true })
+    const error = await shell.openPath(libraryDirectory)
+    return error ? { ok: false, error } : { ok: true }
   })
 }
 
@@ -229,7 +399,16 @@ function registerIpc() {
 function buildMenu() {
   const template = [
     ...(isMac ? [{ role: 'appMenu' }] : []),
-    { role: 'fileMenu' },
+    { label: '文件', submenu: [
+      { id: 'open-file', label: '打开文件…', accelerator: 'CmdOrCtrl+O', click: () => queueFileEvent({ kind: 'command', command: 'open' }) },
+      { id: 'save-file', label: '保存文件', accelerator: 'CmdOrCtrl+S', click: () => queueFileEvent({ kind: 'command', command: 'save' }) },
+      { id: 'save-file-as', label: '另存为 Markdown…', accelerator: 'CmdOrCtrl+Shift+S', click: () => queueFileEvent({ kind: 'command', command: 'saveAs' }) },
+      { type: 'separator' },
+      { id: 'reveal-file', label: isMac ? '在 Finder 中显示文档位置' : '显示文档位置', accelerator: 'CmdOrCtrl+Shift+R', click: () => queueFileEvent({ kind: 'command', command: 'reveal' }) },
+      { label: '打开文档文件夹', click: () => queueFileEvent({ kind: 'command', command: 'dataFolder' }) },
+      { type: 'separator' },
+      { role: isMac ? 'close' : 'quit' },
+    ] },
     { role: 'editMenu' }, // 复制/粘贴/撤销等编辑快捷键
     { role: 'viewMenu' },
     { role: 'windowMenu' },
@@ -237,12 +416,13 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
-app.whenReady().then(() => {
+if (gotLock) app.whenReady().then(() => {
+  logLifecycle(`startup version=${app.getVersion()} electron=${process.versions.electron} os=${require('os').release()}`)
   buildMenu()
   registerIpc()
-  createWindow()
+  if (mainWindows.size === 0) createWindow()
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    if (mainWindows.size === 0) createWindow()
   })
 })
 

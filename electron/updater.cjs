@@ -3,21 +3,16 @@
 const { app, BrowserWindow } = require('electron')
 const fs = require('fs')
 const path = require('path')
-const { spawn } = require('child_process')
+const { spawn, execFileSync } = require('child_process')
+const { createHash } = require('crypto')
+const { Readable, Transform } = require('stream')
+const { pipeline } = require('stream/promises')
+const { createMacUpdateScript } = require('./update-swap.cjs')
+const verifiedDownloads = new Map()
 
 const REPO = 'starlightpop/TDocs'
 const API_URL = `https://api.github.com/repos/${REPO}/releases/latest`
 const HEADERS = { 'User-Agent': 'TDocs-Updater', Accept: 'application/vnd.github+json' }
-
-/** 把 GitHub Release 直链转成国内镜像，避开科学上网限制。 */
-function mirrorToDomestic(url) {
-  if (!url) return url
-  // https://github.com/starlightpop/TDocs/releases/download/v0.2.8/xxx.zip
-  // →  https://ghfast.top/https://github.com/starlightpop/TDocs/releases/download/v0.2.8/xxx.zip
-  const m = url.match(/^https:\/\/github\.com\/.+\/releases\/download\/v[\d.]+\/[^/]+$/)
-  if (!m) return url
-  return `https://ghfast.top/${url}`
-}
 
 /** 纯数字 semver 比较（0.2.2 < 0.2.10）。返回 1 / -1 / 0。 */
 function semverCompare(a, b) {
@@ -39,7 +34,7 @@ function findAsset(release) {
 }
 
 async function getLatestRelease() {
-  const res = await fetch(API_URL, { headers: HEADERS })
+  const res = await fetch(API_URL, { headers: HEADERS, signal: AbortSignal.timeout(15000) })
   if (!res.ok) throw new Error(`GitHub API 请求失败（HTTP ${res.status}）`)
   return res.json()
 }
@@ -54,75 +49,87 @@ async function checkForUpdates() {
   }
   const asset = findAsset(release)
   return {
-    hasUpdate: true,
+    hasUpdate: Boolean(asset),
     current,
     latest: remote,
     notes: String(release.body || '').slice(0, 4000),
     assetName: asset?.name || '',
-    assetUrl: mirrorToDomestic(asset?.browser_download_url || ''),
+    assetUrl: asset?.browser_download_url || '',
+    digest: asset?.digest || '',
     size: asset?.size || 0,
   }
 }
 
 /** 下载更新包到 userData/updates/，实时回调进度（0-100，未知为 -1）。 */
-async function downloadUpdate(assetUrl, filename, onProgress) {
+async function downloadUpdate(assetUrl, filename, onProgress, digest) {
+  if (!/^https:\/\/github\.com\/starlightpop\/TDocs\/releases\/download\//.test(assetUrl) ||
+      !/^TDocs-[\d.]+-(arm64-mac\.zip|Setup\.exe)$/.test(filename)) {
+    throw new Error('更新包来源或文件名无效')
+  }
+  if (!/^sha256:[a-f0-9]{64}$/i.test(digest || '')) throw new Error('更新包缺少完整性校验，暂不能自动安装。')
   const dir = path.join(app.getPath('userData'), 'updates')
   await fs.promises.mkdir(dir, { recursive: true })
   const target = path.join(dir, filename)
   const tmp = target + '.download'
-  const res = await fetch(assetUrl, { headers: HEADERS })
-  if (!res.ok) throw new Error(`下载更新失败（HTTP ${res.status}）`)
-  const total = Number(res.headers.get('content-length')) || 0
-  let received = 0
-  const out = fs.createWriteStream(tmp)
-  const reader = res.body.getReader()
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    out.write(Buffer.from(value))
-    received += value.length
-    onProgress?.(total ? Math.round((received / total) * 100) : -1, received, total)
+  verifiedDownloads.delete(target)
+  const hash = createHash('sha256')
+  try {
+    const res = await fetch(assetUrl, { headers: HEADERS, signal: AbortSignal.timeout(10 * 60 * 1000) })
+    if (!res.ok || !res.body) throw new Error(`下载更新失败（HTTP ${res.status}）`)
+    const total = Number(res.headers.get('content-length')) || 0
+    let received = 0
+    const progress = new Transform({
+      transform(chunk, _encoding, callback) {
+        hash.update(chunk)
+        received += chunk.length
+        onProgress?.(total ? Math.round(received / total * 100) : -1, received, total)
+        callback(null, chunk)
+      },
+    })
+    await pipeline(Readable.fromWeb(res.body), progress, fs.createWriteStream(tmp))
+    if (`sha256:${hash.digest('hex')}` !== digest.toLowerCase()) throw new Error('更新包校验失败，请重新下载。')
+    await fs.promises.rename(tmp, target)
+    verifiedDownloads.set(target, digest.toLowerCase())
+    return target
+  } catch (error) {
+    await fs.promises.rm(tmp, { force: true }).catch(() => {})
+    throw error
   }
-  await new Promise((resolve, reject) => out.end((err) => (err ? reject(err) : resolve())))
-  await fs.promises.rename(tmp, target)
-  return target
 }
 
-/** macOS：解压 zip 替换 /Applications/TDocs.app。由独立脚本在应用退出后执行。 */
+function requireVerifiedDownload(file) {
+  const digest = verifiedDownloads.get(file)
+  if (!digest) throw new Error('请先下载并校验更新包。')
+  const actual = `sha256:${createHash('sha256').update(fs.readFileSync(file)).digest('hex')}`
+  if (actual !== digest) throw new Error('更新包已改变，请重新下载。')
+}
+
 function applyMacUpdate(zipPath) {
-  const appRoot = path.dirname(path.dirname(path.dirname(app.getPath('exe')))) // .../TDocs.app
+  requireVerifiedDownload(zipPath)
+  const appRoot = path.dirname(path.dirname(path.dirname(app.getPath('exe'))))
+  if (path.basename(appRoot) !== 'TDocs.app') throw new Error('请从已安装的 TDocs 应用中更新。')
   const updatesDir = path.join(app.getPath('userData'), 'updates')
-  const script = path.join(updatesDir, 'apply-update.sh')
-  const content = `#!/bin/bash
-# TDocs 自更新脚本（由应用生成，运行在应用退出后）
-APP="$1"
-ZIP="$2"
-sleep 1
-pkill -9 -f "TDocs.app/Contents/MacOS" 2>/dev/null || true
-sleep 1
-TMP="\${APP}.updating"
-rm -rf "\${TMP}"
-if ! unzip -q "\${ZIP}" -d "\${TMP}"; then
-  rm -rf "\${TMP}"
-  open "\${APP}" || true
-  exit 1
-fi
-rm -rf "\${APP}"
-if [ -d "\${TMP}/TDocs.app" ]; then
-  mv "\${TMP}/TDocs.app" "\${APP}"
-  rm -rf "\${TMP}"
-else
-  mv "\${TMP}" "\${APP}"
-fi
-rm -f "\${ZIP}"
-open "\${APP}"
-`
-  fs.writeFileSync(script, content, { mode: 0o755 })
-  spawn('/bin/bash', [script, appRoot, zipPath], { detached: true, stdio: 'ignore' }).unref()
+  const stage = fs.mkdtempSync(path.join(updatesDir, 'stage-'))
+  try {
+    execFileSync('/usr/bin/ditto', ['-x', '-k', zipPath, stage])
+    const stagedApp = path.join(stage, 'TDocs.app')
+    const bundleId = execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleIdentifier', path.join(stagedApp, 'Contents/Info.plist')], { encoding: 'utf8' }).trim()
+    if (bundleId !== 'com.tdocs.app') throw new Error('更新包不是 TDocs 应用。')
+    fs.accessSync(path.join(stagedApp, 'Contents/MacOS/TDocs'), fs.constants.X_OK)
+    execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', stagedApp])
+    const script = path.join(stage, 'apply-update.sh')
+    fs.writeFileSync(script, createMacUpdateScript(), { mode: 0o700 })
+    const backup = `${appRoot}.previous-${Date.now()}`
+    spawn('/bin/bash', [script, appRoot, stagedApp, backup, String(process.pid)], { detached: true, stdio: 'ignore' }).unref()
+  } catch (error) {
+    fs.rmSync(stage, { recursive: true, force: true })
+    throw error
+  }
 }
 
 /** Windows：NSIS 静默安装（/S）。等待应用退出后由脚本启动安装器。 */
 function applyWinUpdate(exePath) {
+  requireVerifiedDownload(exePath)
   const updatesDir = path.join(app.getPath('userData'), 'updates')
   const script = path.join(updatesDir, 'apply-update.bat')
   const content = `@echo off

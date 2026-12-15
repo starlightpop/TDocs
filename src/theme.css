@@ -18,9 +18,9 @@
   --border: #dde1e8;
   --border-strong: #c9cfd9;
 
-  --accent: #4f6ef7;
-  --accent-hover: #3f5ce0;
-  --accent-soft: rgba(79, 110, 247, 0.12);
+  --accent: #007aff;
+  --accent-hover: #0068da;
+  --accent-soft: rgba(0, 122, 255, 0.12);
   --accent-text: #ffffff;
 
   --danger: #e5484d;
@@ -34,7 +34,7 @@
   --page-bg: #ffffff;
   --page-shadow: 0 1px 3px rgba(16, 24, 40, 0.1), 0 4px 16px rgba(16, 24, 40, 0.06);
 
-  --selection: rgba(79, 110, 247, 0.2);
+  --selection: rgba(0, 122, 255, 0.2);
   --scrollbar-thumb: #c4cad4;
   --scrollbar-track: transparent;
 
@@ -64,9 +64,9 @@
   --border: #2a2f3a;
   --border-strong: #383f4d;
 
-  --accent: #6d8aff;
-  --accent-hover: #85a0ff;
-  --accent-soft: rgba(109, 138, 255, 0.16);
+  --accent: #0a84ff;
+  --accent-hover: #409cff;
+  --accent-soft: rgba(10, 132, 255, 0.16);
   --accent-text: #0e1013;
 
   --danger: #f16063;
@@ -80,7 +80,7 @@
   --page-bg: #16191f;
   --page-shadow: 0 1px 3px rgba(0, 0, 0, 0.5), 0 4px 16px rgba(0, 0, 0, 0.4);
 
-  --selection: rgba(109, 138, 255, 0.3);
+  --selection: rgba(10, 132, 255, 0.3);
   --scrollbar-thumb: #3a4050;
   --scrollbar-track: transparent;
 

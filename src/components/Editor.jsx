@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useEditor, EditorContent } from '@tiptap/react'
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
@@ -28,7 +28,7 @@ import TableHeader from '@tiptap/extension-table-header'
 import TableCell from '@tiptap/extension-table-cell'
 import TaskList from '@tiptap/extension-task-list'
 import TaskItem from '@tiptap/extension-task-item'
-import { DOMParser as PMDOMParser, DOMSerializer as PMDOMSerializer } from '@tiptap/pm/model'
+import { DOMParser as PMDOMParser, DOMSerializer as PMDOMSerializer, Slice } from '@tiptap/pm/model'
 import { nodesToMd } from '../lib/exporter.js'
 import { looksLikeMarkdown, renderMarkdown, shouldPreferMarkdownPaste } from '../lib/markdown.js'
 import { extractHeadings } from '../lib/headings.js'
@@ -46,11 +46,12 @@ import { CODE_LANGUAGES, getCodeLanguageLabel, getCodeCompletionCandidates, reso
 // 将 HTML 内容转换并插入到编辑器指定位置。
 // 插入后光标自动落到内容末尾之后（避开代码块等叶子块）——
 // 粘贴 Markdown 即使识别出代码块，光标也不困在代码块内。
-function insertHtmlContent(view, html, pos) {
+function insertHtmlContent(view, html, pos, preserveBlocks = false) {
   const doc = new DOMParser().parseFromString(html, 'text/html')
-  const slice = PMDOMParser.fromSchema(view.state.schema).parseSlice(doc.body)
+  const parser = PMDOMParser.fromSchema(view.state.schema)
+  const slice = preserveBlocks ? new Slice(parser.parse(doc.body).content, 0, 0) : parser.parseSlice(doc.body)
   let tr = pos != null ? view.state.tr.insert(pos, slice.content) : view.state.tr.replaceSelection(slice)
-  const end = Math.min(tr.doc.content.size, (pos != null ? pos : tr.selection.from) + slice.content.size)
+  const end = Math.min(tr.doc.content.size, pos != null ? pos + slice.content.size : tr.selection.to)
   let cursor = end
   const endRes = tr.doc.resolve(Math.max(0, Math.min(cursor, tr.doc.content.size)))
   // 光标若落在代码块内（内容末尾即代码块、文档无后续块）：代码块后新建段落再落光标
@@ -70,7 +71,8 @@ function insertHtmlContent(view, html, pos) {
 
 // 将 Markdown 文本转换并插入
 function insertMarkdownText(view, text, pos) {
-  insertHtmlContent(view, renderMarkdown(text), pos)
+  const html = renderMarkdown(text)
+  insertHtmlContent(view, html, pos, /<(?:h[1-6]|ul|ol|blockquote|pre|table)\b/.test(html))
 }
 
 const escapeHtmlText = (s) =>
@@ -107,10 +109,8 @@ function applyPasteData(view, { text = '', html = '' } = {}) {
     const cleaned = html
       .replace(/<p>[ \t\n\r]*<\/p>/gi, '')
       .replace(/<br>\s*<br>/gi, '<br>')
-    const frag = document.createRange().createContextualFragment(cleaned)
-    const parsed = PMDOMParser.fromSchema(view.state.schema).parse(frag)
-    if (parsed && parsed.content.size > 0) {
-      view.dispatch(view.state.tr.replaceSelection(parsed).scrollIntoView())
+    if (cleaned.trim()) {
+      insertHtmlContent(view, cleaned, null)
       return true
     }
   }
@@ -547,7 +547,9 @@ function AiAcceptCard({ editor, diff, onResolve }) {
 }
 
 export default function Editor({ doc, onChange, onStats, onReady, onHeadings, onAi, onMultiAi, onSelection, onSelectionRange, aiSelection = null, aiInline = null, onResolveInline, onOpenFind, onOpenHistory, onOpenExport, initialViewPos = null, initialScrollTop = null }) {
-  const saveTimer = useRef(null)
+  // Tiptap normalizes imported HTML. Compare input snapshots, not serialized
+  // output, so opening a document does not parse and replace it a second time.
+  const appliedContentRef = useRef(null)
   const [ctxMenu, setCtxMenu] = useState(null)
   const [terminalRun, setTerminalRun] = useState(null)
   const wrapRef = useRef(null)
@@ -571,7 +573,7 @@ export default function Editor({ doc, onChange, onStats, onReady, onHeadings, on
       Highlight.configure({ multicolor: true }),
       TextAlign.configure({ types: ['heading', 'paragraph'] }),
       Link.configure({ openOnClick: false, autolink: true, linkOnPaste: true }),
-      Image,
+      Image.configure({ allowBase64: true }),
       Placeholder.configure({
         placeholder: '开始写作，输入 / 或直接输入文字…',
       }),
@@ -595,9 +597,24 @@ export default function Editor({ doc, onChange, onStats, onReady, onHeadings, on
 
   const editor = useEditor({
     extensions,
-    content: doc?.content || '',
+    // EditorContent attaches the view and installs node views after mounting.
+    // Populate once after that step, avoiding a detached full-document render
+    // followed by another full node-view rebuild.
+    content: '',
     editorProps: {
       attributes: { class: 'editor-content' },
+      handleKeyDown: (view, event) => {
+        // Option changes event.key on macOS; physical digit codes stay stable.
+        const match = /^Digit([0-6])$/.exec(event.code)
+        if (!match || !(event.metaKey || event.ctrlKey) || !event.altKey || event.shiftKey || event.isComposing) return false
+        const level = Number(match[1])
+        const ed = view.dom.editor
+        if (!ed) return false
+        event.preventDefault()
+        if (level === 0) ed.commands.setParagraph()
+        else ed.commands.setHeading({ level })
+        return true
+      },
       // 复制/剪切：text/plain 换成 Markdown 语法（标题 #、列表 -、加粗 **），
       // 粘贴到任意 Markdown 编辑器都能被识别；text/html 保持富文本不变。
       handleCopy: (view, event) => {
@@ -673,10 +690,11 @@ export default function Editor({ doc, onChange, onStats, onReady, onHeadings, on
       })
       // 大纲更新
       onHeadings?.(extractHeadings(ed))
-      // 内容保存：不再在编辑器内做 600ms 防抖——持续输入时 onChange 永远不触发，
-      // 导致内容一直不落盘而 UI 却显示“已保存”。改为每次更新立即上报，
-      // 由 App 层做“防抖 + 节流”双保险（空闲 800ms 保存 / 持续输入每 2s 强制保存）。
-      onChange?.(ed.getHTML())
+      // Report edits immediately; App's write queue coalesces persistence.
+      // Unmount must not serialize/re-save an unchanged document.
+      const html = ed.getHTML()
+      appliedContentRef.current = html
+      onChange?.(html)
     },
   })
 
@@ -718,13 +736,15 @@ export default function Editor({ doc, onChange, onStats, onReady, onHeadings, on
   }, [editor])
 
   // 外部内容回填：启动加载 / 恢复快照等场景，App 层把 localStorage/IDB 全文填进 docs 后，
-  // Editor 需把新内容同步进来。自己输入产生的内容（getHTML 已等于 doc.content）不回灌，避免光标跳动。
+  // Compare the last applied/emitted snapshot without serializing the document.
   useEffect(() => {
     if (!editor) return
     const html = doc?.content || ''
-    if (editor.getHTML() === html) return
+    if (appliedContentRef.current === html) return
     // 仅在编辑器当前内容确实落后于外部时回填（emitUpdate=false，不回环上报）
-    editor.commands.setContent(html, false)
+    // Loading a snapshot must not become an undo step that erases the body.
+    editor.chain().setContent(html, false).setMeta('addToHistory', false).run()
+    appliedContentRef.current = html
     // 回填不触发 onUpdate，手动补一次统计与大纲
     onStats?.({
       words: editor.storage.characterCount.words(),
@@ -755,21 +775,22 @@ export default function Editor({ doc, onChange, onStats, onReady, onHeadings, on
     return () => cancelAnimationFrame(raf)
   }, [editor, initialViewPos, initialScrollTop, doc?.id])
 
-  useEffect(() => () => {
-    if (saveTimer.current) clearTimeout(saveTimer.current)
-    if (editor) onChange?.(editor.getHTML())
-  }, [editor, onChange])
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     const canvas = canvasRef.current
     const page = wrapRef.current?.querySelector('.document-page')
     if (!canvas || !page) return undefined
 
+    let previousHeight = 0
     const updateViewportReserve = () => {
-      const viewport = Math.max(480, canvas.clientHeight || 0)
-      page.style.setProperty('--editor-viewport-height', `${Math.ceil(viewport)}px`)
+      // clientHeight includes canvas padding; keep the initial and resize
+      // measurements identical instead of alternating between box models.
+      const viewport = Math.ceil(Math.max(480, canvas.clientHeight))
+      if (viewport === previousHeight) return
+      previousHeight = viewport
+      page.style.setProperty('--editor-viewport-height', `${viewport}px`)
     }
-
+    // Measure the empty canvas before the passive effect inserts the full body.
+    // Setting padding after its first layout would lay out every paragraph twice.
     updateViewportReserve()
     const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(updateViewportReserve) : null
     observer?.observe(canvas)
@@ -791,6 +812,7 @@ export default function Editor({ doc, onChange, onStats, onReady, onHeadings, on
   // AI 面板打开后使用请求发起时保存的范围，不受后续光标移动影响。
   useEffect(() => {
     if (!editor) return
+    if (!aiSelection && !aiSelKey.getState(editor.state)?.find().length) return
     const max = editor.state.doc.content.size
     const from = Math.max(0, Math.min(max, Number(aiSelection?.from)))
     const to = Math.max(from, Math.min(max, Number(aiSelection?.to)))

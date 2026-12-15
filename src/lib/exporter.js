@@ -44,9 +44,18 @@ export function exportText(title, text) {
 }
 
 export function exportMarkdown(title, html) {
+  downloadFile(`${title || '未命名'}.md`, documentToMarkdown(title, html), 'text/markdown;charset=utf-8')
+}
+
+export function documentToMarkdown(title, html) {
+  return `# ${title || '未命名'}\n\n${documentBodyToMarkdown(html)}`
+}
+
+export function documentBodyToMarkdown(html, options = {}) {
   const doc = new DOMParser().parseFromString(html || '', 'text/html')
-  const md = nodesToMd(doc.body).replace(/\n{3,}/g, '\n\n').trim()
-  downloadFile(`${title || '未命名'}.md`, `# ${title || '未命名'}\n\n${md}\n`, 'text/markdown;charset=utf-8')
+  const raw = nodesToMd(doc.body, options)
+  const md = (options.library ? raw : raw.replace(/\n{3,}/g, '\n\n')).trim()
+  return `${md}\n`
 }
 
 function escapeHtml(s) {
@@ -203,7 +212,12 @@ export function nodesToMd(parent, ctx = {}) {
 
 function nodeToMd(node, ctx) {
   if (node.nodeType === Node.TEXT_NODE) {
-    return node.textContent.replace(/\s+/g, ' ')
+    const text = node.textContent.replace(ctx.chapter ? /[ \t\r\n\f]+/g : /\s+/g, ' ')
+    if (!ctx.library) return text
+    const escaped = text.replace(/([\\`*_{}\[\]<>#])/g, '\\$1')
+    if (ctx.chapter) return escaped.replace(/^(\s*)([-+])(?=\s)/, '$1\\$2')
+      .replace(/^(\s*)(\d+)([.)])(?=\s)/, '$1$2\\$3')
+    return escaped.replace(/^(\s*)([-+]|\d+[.)])(?=\s)/, '$1\\$2')
   }
   if (node.nodeType !== Node.ELEMENT_NODE) return ''
   const tag = node.tagName.toLowerCase()
@@ -218,26 +232,38 @@ function nodeToMd(node, ctx) {
     case 'h6': return `\n###### ${inner().trim()}\n\n`
     case 'p': {
       if (node.querySelector('img')) return nodesToMd(node, ctx)
-      const text = inner().trim()
+      const text = ctx.chapter ? inner().replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '') : inner().trim()
       return text ? `${text}\n\n` : '\n'
     }
-    case 'br': return '\n'
+    case 'br': return ctx.chapter ? '  \n' : '\n'
     case 'strong': case 'b': return `**${inner()}**`
     case 'em': case 'i': return `*${inner()}*`
     case 'u': return inner()
     case 's': case 'strike': case 'del': return `~~${inner()}~~`
-    case 'code': return ctx.inPre ? node.textContent : `\`${node.textContent}\``
-    case 'pre': return `\n\`\`\`\n${node.textContent.replace(/\n$/, '')}\n\`\`\`\n\n`
+    case 'code': {
+      if (ctx.inPre) return node.textContent
+      if (!ctx.chapter) return `\`${node.textContent}\``
+      const code = node.textContent
+      const fence = '`'.repeat(Math.max(1, ...[...code.matchAll(/`+/g)].map(match => match[0].length + 1)))
+      const pad = /^[` ]|[` ]$/.test(code) ? ' ' : ''
+      return `${fence}${pad}${code}${pad}${fence}`
+    }
+    case 'pre': {
+      const fence = '`'.repeat(Math.max(3, ...[...node.textContent.matchAll(/`+/g)].map((match) => match[0].length + 1)))
+      const language = ctx.library ? (node.querySelector('code')?.className.match(/language-([\w-]+)/)?.[1] || '') : ''
+      return `\n${fence}${language}\n${node.textContent.replace(/\n$/, '')}\n${fence}\n\n`
+    }
     case 'blockquote':
       return inner().trim().split('\n').map((l) => `> ${l}`).join('\n') + '\n\n'
     case 'a': return `[${inner()}](${node.getAttribute('href') || ''})`
     case 'img': {
       const src = node.getAttribute('src') || ''
-      return src.startsWith('data:') ? '\n*[内嵌图片已省略导出]*\n\n' : `![${node.getAttribute('alt') || ''}](${src})\n\n`
+      return src.startsWith('data:') && !ctx.preserveImages ? '\n*[内嵌图片已省略导出]*\n\n' : `![${node.getAttribute('alt') || ''}](${src})\n\n`
     }
     case 'hr': return '\n---\n\n'
     case 'mark': return `==${inner()}==`
     case 'ul': {
+      if (ctx.chapter) return chapterListToMd(node, ctx)
       if (node.getAttribute('data-type') === 'taskList') {
         return Array.from(node.children).map((li) => {
           const checked = li.getAttribute('data-checked') === 'true'
@@ -248,16 +274,34 @@ function nodeToMd(node, ctx) {
       return Array.from(node.children).map((li) => `- ${nodesToMd(li, ctx).trim()}\n`).join('') + '\n'
     }
     case 'ol':
+      if (ctx.chapter) return chapterListToMd(node, ctx)
       return Array.from(node.children).map((li, i) => `${i + 1}. ${nodesToMd(li, ctx).trim()}\n`).join('') + '\n'
     case 'li': case 'div': return nodesToMd(node, ctx)
-    case 'table': return tableToMd(node) + '\n\n'
+    case 'table': return tableToMd(node, ctx) + '\n\n'
     default: return inner()
   }
 }
 
-function tableToMd(table) {
+function chapterListToMd(list, ctx) {
+  const ordered = list.tagName.toLowerCase() === 'ol'
+  const start = Number(list.getAttribute('start') || 1)
+  const task = list.getAttribute('data-type') === 'taskList'
+  return Array.from(list.children).map((li, i) => {
+    const prefix = ordered ? `${start + i}. ` : '- '
+    const check = task ? `[${li.getAttribute('data-checked') === 'true' ? 'x' : ' '}] ` : ''
+    const body = nodesToMd(task ? li.querySelector('div') || li : li, ctx).trimEnd().replace(/^\n+/, '')
+    const lines = body.split('\n')
+    const indent = ' '.repeat(prefix.length)
+    return prefix + check + lines.map((line, n) => n ? (line ? indent + line : '') : line).join('\n') + '\n'
+  }).join('') + '\n'
+}
+
+function tableToMd(table, ctx = {}) {
   const rows = Array.from(table.querySelectorAll('tr')).map((tr) =>
-    Array.from(tr.children).map((cell) => nodesToMd(cell, {}).replace(/\n/g, ' ').trim())
+    Array.from(tr.children).map((cell) => {
+      const value = nodesToMd(cell, ctx).replace(/\n/g, ' ').trim()
+      return ctx.chapter ? value.replace(/\|/g, '\\|') : value
+    })
   )
   if (!rows.length) return ''
   const cols = Math.max(...rows.map((r) => r.length))

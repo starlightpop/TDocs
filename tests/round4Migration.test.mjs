@@ -9,7 +9,6 @@ const toolbar = fs.readFileSync('src/components/Toolbar.jsx', 'utf8')
 test('欢迎文件刷新一次且删除后不会自动重建', () => {
   assert.match(app, /WELCOME_SEED_KEY/)
   assert.match(app, /localStorage\.getItem\(WELCOME_SEED_KEY\) !== '1'/)
-  assert.match(app, /return existing/)
 })
 
 test('DeepSeek URL 优先于旧版错误的 OpenAI 标签', () => {

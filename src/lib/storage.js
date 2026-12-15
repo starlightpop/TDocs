@@ -14,6 +14,8 @@ import {
   isQuotaError,
 } from './idb.js'
 
+import { createLatestWriteQueue } from './writeQueue.js'
+
 const DOCS_KEY = 'inkdocs.documents.v1'
 const ACTIVE_KEY = 'inkdocs.activeDoc.v1'
 const THEME_KEY = 'inkdocs.theme.v1'
@@ -21,6 +23,12 @@ const GROUPS_KEY = 'inkdocs.groups.v1'
 const MIGRATION_FLAG = '__idb_migrated__'
 const DOC_CACHE_KEY = '__docs_cache__'
 const META_GROUPS_KEY = 'groups.v1'
+let snapshotClock = 0
+export function nextSnapshotTimestamp() {
+  snapshotClock = Math.max(Date.now(), snapshotClock + 1)
+  return snapshotClock
+}
+
 const META_ACTIVE_KEY = 'activeId.v1'
 
 function normalizeGroup(group = {}) {
@@ -82,7 +90,7 @@ function readCache() {
     const raw = localStorage.getItem(DOC_CACHE_KEY)
     if (!raw) return []
     const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed.map(normalizeMeta) : []
+    return Array.isArray(parsed) ? parsed.map(normalizeMeta).filter(Boolean) : []
   } catch {
     return []
   }
@@ -127,7 +135,8 @@ function ensureCache() {
   try {
     const raw = localStorage.getItem(DOCS_KEY)
     if (raw) {
-      const parsed = JSON.parse(raw)
+      const value = JSON.parse(raw)
+      const parsed = Array.isArray(value) ? value : value?.docs
       if (Array.isArray(parsed)) {
         cachedDocs = parsed.map(normalizeDoc).map((d) => normalizeMeta(d))
         return cachedDocs
@@ -186,24 +195,16 @@ export function saveTheme(theme) {
 // ---------- 异步 / 真实写入 ----------
 
 // IDB 超时保护：IDB 可能因 leveldb 损坏 / 版本迁移 / 环境异常而永不回调，
-// 此时绝不能阻塞应用——localStorage 直写才是真正的保底（见 handleContentChange）。
+// 读取有时间上限，写入由 driver 在事务层超时中止，不能把超时当成功。
 export function withTimeout(promise, ms = 3000, fallback = null) {
+  let timer
   return Promise.race([
     Promise.resolve(promise),
-    new Promise((resolve) => setTimeout(() => resolve(fallback), ms)),
-  ])
+    new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), ms) }),
+  ]).finally(() => clearTimeout(timer))
 }
 
-let writeQueue = Promise.resolve()
-
-function enqueueWrite(task) {
-  writeQueue = writeQueue.then(() => task().catch((err) => {
-    // 不在 enqueue 内部抛出，否则后续任务会被打断
-    // eslint-disable-next-line no-console
-    console.error('写入队列任务失败', err)
-  }))
-  return writeQueue
-}
+const enqueueWrite = createLatestWriteQueue()
 
 export function getDoc(id) {
   return storage().getDoc(id)
@@ -227,25 +228,13 @@ export function getDocSize(id) {
 
 // 写入主路径：debounce 由调用点（App.jsx）控制；这里只负责串行化。
 // 返回 {ok:true} 或 {ok:false, reason:'quota'|'error', error}
-export function tryWriteDocs(docs) {
+export function tryWriteDocs(docs, savedAt = Date.now()) {
   return enqueueWrite(async () => {
     const normalized = (docs || []).map(normalizeDoc)
     const s = storage()
     try {
-      // 先删旧的（id 不再出现）；IDB 卡死/超时则直接放弃异步写，localStorage 直写已保底
-      const existing = await withTimeout(s.getAllDocs(), 3000, null)
-      if (existing === null) {
-        return { ok: false, reason: 'idb-timeout' }
-      }
-      const incomingIds = new Set(normalized.map((d) => d.id))
-      for (const prev of existing) {
-        if (!incomingIds.has(prev.id)) {
-          await s.deleteDoc(prev.id)
-        }
-      }
-      for (const doc of normalized) {
-        await withTimeout(s.setDoc(doc), 3000, null)
-      }
+      // 全文快照在同一事务中提交，异常时保留上一份完整数据。
+      await s.replaceDocs(normalized, savedAt)
       writeCache(normalized)
       cachedDocs = null
       ensureCache.__refreshed = true
@@ -271,7 +260,8 @@ function readLegacyDocs() {
   try {
     const raw = localStorage.getItem(DOCS_KEY)
     if (!raw) return []
-    const parsed = JSON.parse(raw)
+    const value = JSON.parse(raw)
+    const parsed = Array.isArray(value) ? value : value?.docs
     return Array.isArray(parsed) ? parsed.map(normalizeDoc) : []
   } catch {
     return []
@@ -325,12 +315,13 @@ export async function bootstrapStorage() {
     // 首次启动：把 localStorage 中的 docs + groups 全部复制到 IDB
     const legacyDocs = readLegacyDocs()
     const legacyGroups = readLegacyGroups()
-    for (const doc of legacyDocs) await withTimeout(s.setDoc(doc), 3000, null)
-    if (legacyGroups.length) await withTimeout(s.setMeta(META_GROUPS_KEY, legacyGroups), 3000, null)
+    // 已有 IDB 全文时不允许旧格式迁移覆盖它。
+    if (!docs.length && legacyDocs.length) await s.replaceDocs(legacyDocs, 0)
+    if (legacyGroups.length) await s.setMeta(META_GROUPS_KEY, legacyGroups)
     const active = localStorage.getItem(ACTIVE_KEY)
-    if (active) await withTimeout(s.setMeta(META_ACTIVE_KEY, active), 3000, null)
+    if (active) await s.setMeta(META_ACTIVE_KEY, active)
     localStorage.setItem(MIGRATION_FLAG, '1')
-    writeCache(legacyDocs)
+    writeCache(docs.length ? docs : legacyDocs)
     cachedDocs = null
     invalidateCache()
     return { ok: true, migrated: true, count: legacyDocs.length }
@@ -382,11 +373,11 @@ export function formatTime(timestamp) {
 }
 
 // 直写 localStorage 完整文档（同步、从不抛异常）。IDB 可能因 quota / put 错误失败，
-// 但 localStorage 作为兜底保证了最基本的"打了字就不会丢"。
-export function saveDocsLocalSync(docs) {
+// 返回值用于保存状态；容量不足时必须等待数据库事务提交或提示失败。
+export function saveDocsLocalSync(docs, savedAt = Date.now()) {
   try {
     const arr = (docs || []).map(normalizeDoc)
-    localStorage.setItem(DOCS_KEY, JSON.stringify(arr))
+    localStorage.setItem(DOCS_KEY, JSON.stringify({ format: 2, savedAt, docs: arr }))
     return true
   } catch (e) {
     // eslint-disable-next-line no-console
@@ -400,7 +391,8 @@ export function loadDocsLocalSync() {
   try {
     const raw = localStorage.getItem(DOCS_KEY)
     if (!raw) return []
-    return JSON.parse(raw).map(normalizeDoc)
+    const value = JSON.parse(raw)
+    return (Array.isArray(value) ? value : value.docs).map(normalizeDoc)
   } catch {
     return []
   }
@@ -424,3 +416,28 @@ export function __setStorageDriverForTest(driver) {
 }
 
 export { storage as __idbInstance }
+
+// 读取完整快照之后才允许编辑；空文档集同样是一份有效的删除结果。
+export async function loadDocumentSnapshot() {
+  let local = null
+  let unreadableLocal = false
+  try {
+    const raw = localStorage.getItem(DOCS_KEY)
+    if (raw !== null) {
+      const value = JSON.parse(raw)
+      if (Array.isArray(value)) local = { docs: value, savedAt: 0 }
+      else if (value && Array.isArray(value.docs)) local = value
+      else unreadableLocal = true
+    }
+  } catch { unreadableLocal = true }
+  let database = null
+  try { database = await storage().getSnapshot() } catch (error) {
+    if (!local) throw error
+  }
+  if (unreadableLocal && !database?.docs?.length && !database?.savedAt) {
+    throw new Error('本地文档无法读取，且没有可用的数据库快照。')
+  }
+  snapshotClock = Math.max(snapshotClock, Number(local?.savedAt) || 0, Number(database?.savedAt) || 0)
+  const chosen = database && (!local || database.savedAt > (local.savedAt || 0)) ? database : local
+  return (chosen?.docs || []).map(normalizeDoc)
+}

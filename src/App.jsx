@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import logoUrl from './assets/logo.svg'
+import { THEMES, THEME_GROUPS, getThemeKey } from './lib/themes.js'
 import Sidebar from './components/Sidebar.jsx'
 import Toolbar from './components/Toolbar.jsx'
 import Editor from './components/Editor.jsx'
+import MarkdownFileEditor from './components/MarkdownFileEditor.jsx'
 import Outline from './components/Outline.jsx'
 import SettingsDialog from './components/SettingsDialog.jsx'
 import AiPrompt from './components/AiPrompt.jsx'
@@ -12,16 +14,18 @@ import { Icon } from './components/Icons.jsx'
 import {
   loadDocs, loadActiveId, saveActiveId, createDoc,
   loadTheme, saveTheme, stripHtml, classifyDocSize, estimateDocSize, formatTime,
-  loadGroups, saveGroups, createGroup, bootstrapStorage, tryWriteDocs, getDoc,
-  saveDocsLocalSync, loadDocsLocalSync, withTimeout,
+  loadGroups, saveGroups, createGroup, bootstrapStorage, tryWriteDocs,
+  saveDocsLocalSync, loadDocumentSnapshot, nextSnapshotTimestamp, withTimeout,
 } from './lib/storage.js'
-import { exportHtml, exportMarkdown, exportText, exportDocx, exportEpub } from './lib/exporter.js'
+import { exportHtml, exportMarkdown, exportText, exportDocx, exportEpub, documentToMarkdown } from './lib/exporter.js'
 import { scrollToHeadingByIndex, setHeadingsLevel } from './lib/headings.js'
 import { renderMarkdown } from './lib/markdown.js'
 import { saveVersionSnapshot } from './lib/versionHistory.js'
 import { storage as idbStorage } from './lib/idb.js'
 import { buildRecoveryItems } from './lib/recovery.js'
 import { resolveTdocsImages, renderImageTag, compressImageFile } from './lib/imageCompress.js'
+import { synchronizeDocumentLibrary } from './lib/documentLibrary.js'
+import { createLatestWriteQueue } from './lib/writeQueue.js'
 
 const WELCOME_HTML = `
 <h1>欢迎使用 TDocs</h1>
@@ -84,6 +88,15 @@ const WELCOME_HTML = `
 
 const WELCOME_SEED_KEY = 'inkdocs.welcomeSeed.0.2.0-document-preview'
 
+function markdownFileFields(file) {
+  return {
+    title: file.name.replace(/\.(md|markdown|mdown)$/i, ''),
+    filePath: file.filePath, fileRevision: file.revision, fileBaseUrl: file.baseUrl,
+    markdown: file.content, savedMarkdown: file.content,
+    content: renderMarkdown(file.content), updatedAt: Date.now(),
+  }
+}
+
 // 把恢复快照标准化后插入 docs 列表（同步）
 function normalizeDocImported(doc) {
   const now = Date.now()
@@ -145,102 +158,15 @@ export default function App() {
   // 监听系统深浅色变化，跟随系统时实时切换
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
-    const handler = (e) => setSystemDark(e.matches)
+    let active = true
+    const handler = (e) => { if (!window.tdocs?.getSystemTheme) setSystemDark(e.matches) }
     mq.addEventListener('change', handler)
-    return () => mq.removeEventListener('change', handler)
+    const unsubscribe = window.tdocs?.onSystemTheme?.((dark) => { if (active) setSystemDark(dark) })
+    window.tdocs?.getSystemTheme?.().then((dark) => { if (active) setSystemDark(dark) }).catch(() => {})
+    return () => { active = false; mq.removeEventListener('change', handler); unsubscribe?.() }
   }, [])
 
   const theme = themePref === 'system' ? (systemDark ? 'dark' : 'light') : themePref
-
-  // ---------- 整体配色主题：浅色系 / 深色系各 4 套 ----------
-  // 每套定义完整界面与编辑区域配色，不再是单独的“页面颜色”
-  const THEMES = {
-    clean: {
-      name: '清新白', mode: 'light', accent: '#4f6ef7',
-      colors: {
-        'bg': '#f2f4f7', 'bg-canvas': '#e9ebef', 'surface': '#ffffff', 'surface-2': '#f1f3f6', 'surface-3': '#e7eaf0',
-        'text': '#1c1e21', 'text-2': '#4b5563', 'text-3': '#8a919c',
-        'border': '#dde1e8', 'border-strong': '#c9cfd9',
-        'accent': '#4f6ef7', 'accent-hover': '#3f5ce0', 'accent-soft': 'rgba(79,110,247,0.12)', 'accent-text': '#ffffff',
-        'page-bg': '#ffffff', 'selection': 'rgba(79,110,247,0.2)', 'scrollbar-thumb': '#c4cad4',
-      },
-    },
-    cream: {
-      name: '暖米', mode: 'light', accent: '#c98a2d',
-      colors: {
-        'bg': '#f4eee2', 'bg-canvas': '#ede5d4', 'surface': '#fdf9f0', 'surface-2': '#f8f1e3', 'surface-3': '#f0e6d2',
-        'text': '#2b2620', 'text-2': '#6d6253', 'text-3': '#9c907c',
-        'border': '#e7dcc6', 'border-strong': '#d6c8ac',
-        'accent': '#c98a2d', 'accent-hover': '#b5781f', 'accent-soft': 'rgba(201,138,45,0.14)', 'accent-text': '#ffffff',
-        'page-bg': '#fdf8ee', 'selection': 'rgba(201,138,45,0.22)', 'scrollbar-thumb': '#d2c4a8',
-      },
-    },
-    mint: {
-      name: '薄荷', mode: 'light', accent: '#2f9e6e',
-      colors: {
-        'bg': '#edf4ef', 'bg-canvas': '#e2ece5', 'surface': '#f8fbf9', 'surface-2': '#f0f7f2', 'surface-3': '#e5f0e8',
-        'text': '#1f2a24', 'text-2': '#4e6257', 'text-3': '#83938a',
-        'border': '#dce7df', 'border-strong': '#c6d8cc',
-        'accent': '#2f9e6e', 'accent-hover': '#26885d', 'accent-soft': 'rgba(47,158,110,0.13)', 'accent-text': '#ffffff',
-        'page-bg': '#f6faf7', 'selection': 'rgba(47,158,110,0.2)', 'scrollbar-thumb': '#bdd0c3',
-      },
-    },
-    lavender: {
-      name: '淡紫', mode: 'light', accent: '#8b5cf6',
-      colors: {
-        'bg': '#f1eefb', 'bg-canvas': '#e7e2f6', 'surface': '#faf9fe', 'surface-2': '#f3f0fb', 'surface-3': '#eae5f6',
-        'text': '#26223a', 'text-2': '#5d5578', 'text-3': '#948cb0',
-        'border': '#e2ddf2', 'border-strong': '#cfc7e8',
-        'accent': '#8b5cf6', 'accent-hover': '#7c4ee0', 'accent-soft': 'rgba(139,92,246,0.13)', 'accent-text': '#ffffff',
-        'page-bg': '#f8f6fd', 'selection': 'rgba(139,92,246,0.2)', 'scrollbar-thumb': '#c9c0e4',
-      },
-    },
-    night: {
-      name: '暗夜', mode: 'dark', accent: '#6d8aff',
-      colors: {
-        'bg': '#0e1013', 'bg-canvas': '#0a0c0f', 'surface': '#16191f', 'surface-2': '#1d2129', 'surface-3': '#242933',
-        'text': '#e6e8ec', 'text-2': '#a7adba', 'text-3': '#6b7280',
-        'border': '#2a2f3a', 'border-strong': '#383f4d',
-        'accent': '#6d8aff', 'accent-hover': '#85a0ff', 'accent-soft': 'rgba(109,138,255,0.16)', 'accent-text': '#0e1013',
-        'page-bg': '#16191f', 'selection': 'rgba(109,138,255,0.3)', 'scrollbar-thumb': '#3a4050',
-      },
-    },
-    ocean: {
-      name: '深海', mode: 'dark', accent: '#4f8ef7',
-      colors: {
-        'bg': '#0b1220', 'bg-canvas': '#070d18', 'surface': '#111a2c', 'surface-2': '#172238', 'surface-3': '#1e2b45',
-        'text': '#dbe6f5', 'text-2': '#93a4bf', 'text-3': '#5c6b85',
-        'border': '#1f2c42', 'border-strong': '#2b3c58',
-        'accent': '#4f8ef7', 'accent-hover': '#6ba3ff', 'accent-soft': 'rgba(79,142,247,0.17)', 'accent-text': '#0b1220',
-        'page-bg': '#101a2e', 'selection': 'rgba(79,142,247,0.3)', 'scrollbar-thumb': '#2c3b55',
-      },
-    },
-    forest: {
-      name: '墨绿', mode: 'dark', accent: '#3dbb84',
-      colors: {
-        'bg': '#0c1210', 'bg-canvas': '#080e0c', 'surface': '#121a16', 'surface-2': '#18221c', 'surface-3': '#202c24',
-        'text': '#dce8e0', 'text-2': '#8fa397', 'text-3': '#5c6e64',
-        'border': '#22302a', 'border-strong': '#2f423a',
-        'accent': '#3dbb84', 'accent-hover': '#58cf9a', 'accent-soft': 'rgba(61,187,132,0.16)', 'accent-text': '#0c1210',
-        'page-bg': '#101713', 'selection': 'rgba(61,187,132,0.28)', 'scrollbar-thumb': '#2c3b33',
-      },
-    },
-    grape: {
-      name: '暗紫', mode: 'dark', accent: '#a78bfa',
-      colors: {
-        'bg': '#120f1a', 'bg-canvas': '#0d0b14', 'surface': '#1a1626', 'surface-2': '#211c30', 'surface-3': '#2a243c',
-        'text': '#e6e0f0', 'text-2': '#a196c0', 'text-3': '#6f6588',
-        'border': '#2c2540', 'border-strong': '#3b3254',
-        'accent': '#a78bfa', 'accent-hover': '#bda4fc', 'accent-soft': 'rgba(167,139,250,0.16)', 'accent-text': '#120f1a',
-        'page-bg': '#181424', 'selection': 'rgba(167,139,250,0.3)', 'scrollbar-thumb': '#3b3254',
-      },
-    },
-  }
-  // 浅色系 / 深色系分组（菜单展示顺序）
-  const THEME_GROUPS = [
-    ['浅色系', ['clean', 'cream', 'mint', 'lavender']],
-    ['深色系', ['night', 'ocean', 'forest', 'grape']],
-  ]
 
   // 浅色/深色组各自记住最后选择的主题，跟随系统时自动切换
   useEffect(() => {
@@ -249,11 +175,11 @@ export default function App() {
 
   const [lightKey, setLightKey] = useState(() => {
     const saved = localStorage.getItem('inkdocs.themeLight')
-    return THEMES[saved] ? saved : 'clean'
+    return getThemeKey(saved, 'light')
   })
   const [darkKey, setDarkKey] = useState(() => {
     const saved = localStorage.getItem('inkdocs.themeDark')
-    return THEMES[saved] ? saved : 'night'
+    return getThemeKey(saved, 'dark')
   })
   const activeThemeKey = theme === 'dark' ? darkKey : lightKey
   const activeTheme = THEMES[activeThemeKey]
@@ -268,41 +194,22 @@ export default function App() {
   // 应用主题：data-theme + 整套 CSS 变量
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', activeTheme.mode)
+    document.documentElement.setAttribute('data-palette', activeThemeKey)
+    document.documentElement.setAttribute('data-scene', activeTheme.scene ? 'true' : 'false')
     const root = document.documentElement
     for (const [k, v] of Object.entries(activeTheme.colors)) {
       root.style.setProperty(`--${k}`, v)
     }
     localStorage.setItem('inkdocs.accent', activeTheme.accent)
-  }, [activeTheme])
+  }, [activeTheme, activeThemeKey])
 
   // ---------- 文档 ----------
-  const [docs, setDocs] = useState(() => {
-    const existing = loadDocs()
-    const welcomeIndex = existing.findIndex((doc) => doc.isWelcome || doc.title === '欢迎使用 TDocs')
-    if (welcomeIndex >= 0) {
-      const current = existing[welcomeIndex]
-      const welcomeDoc = {
-        ...current,
-        title: '欢迎使用 TDocs',
-        content: WELCOME_HTML,
-        pinned: true,
-        isWelcome: true,
-        group: '',
-      }
-      const next = [welcomeDoc, ...existing.filter((_doc, index) => index !== welcomeIndex)]
-      localStorage.setItem(WELCOME_SEED_KEY, '1')
-      tryWriteDocs(next).catch(() => {})
-      return next.map((doc) => ({ ...doc, content: doc.id === welcomeDoc.id ? doc.content : '' }))
-    }
-    if (localStorage.getItem(WELCOME_SEED_KEY) !== '1') {
-      const welcomeDoc = createDoc('欢迎使用 TDocs', WELCOME_HTML, { pinned: true, isWelcome: true })
-      const next = [welcomeDoc, ...existing]
-      localStorage.setItem(WELCOME_SEED_KEY, '1')
-      tryWriteDocs(next).catch(() => {})
-      return next
-    }
-    return existing
-  })
+  const [docs, setDocs] = useState([])
+  const [storageReady, setStorageReady] = useState(false)
+  const [startupError, setStartupError] = useState('')
+  const storageReadyRef = useRef(false)
+  const saveSequenceRef = useRef(0)
+  const lastSavedRef = useRef(false)
   const [activeId, setActiveId] = useState(() => {
     const id = loadActiveId()
     return id || loadDocs()[0]?.id || null
@@ -310,7 +217,16 @@ export default function App() {
   // docs 最新快照 ref：供 handleContentChange 无竞态取数（避免 updater/闭包旧值覆盖新值）
   const docsRef = useRef(docs)
   useEffect(() => { docsRef.current = docs }, [docs])
-  const [saveState, setSaveState] = useState('saved') // saved | saving | failed
+  const [saveState, setSaveState] = useState('saving') // saved | saving | failed
+  const [fileNotice, setFileNotice] = useState('')
+  const [fileNoticePath, setFileNoticePath] = useState('')
+  const [fileSaving, setFileSaving] = useState(false)
+  const fileSavingRef = useRef(false)
+  const fileDialogRef = useRef(false)
+  const fileActionsRef = useRef({})
+  const libraryQueueRef = useRef(createLatestWriteQueue())
+  const deletingDocRef = useRef(false)
+  const [libraryProblems, setLibraryProblems] = useState([])
   const [stats, setStats] = useState({ words: 0, chars: 0 })
   const [selectedChars, setSelectedChars] = useState(0)
   const [zoomMenuOpen, setZoomMenuOpen] = useState(false)
@@ -336,20 +252,14 @@ export default function App() {
   const editorRef = useRef(null)
   const activeIdRef = useRef(null)
   activeIdRef.current = activeId
-  // 退出兜底：关窗前把编辑器最后内容同步落盘 localStorage（秒级自动保存的最后一道保险）
+  // 输入已同步保存；退出时只检查结果，避免旧编辑器覆盖正在切换的文档。
   useEffect(() => {
-    const flush = () => {
-      try {
-        const ed = editorRef.current
-        const current = docsRef.current
-        if (!ed || !current) return
-        const html = ed.getHTML()
-        const now = Date.now()
-        const next = current.map((d) => (
-          d.id === activeIdRef.current ? { ...d, content: html, updatedAt: now } : d
-        ))
-        saveDocsLocalSync(next)
-      } catch { /* 兜底尽力而为 */ }
+    const flush = (event) => {
+      if (!storageReadyRef.current) return
+      if (!lastSavedRef.current) {
+        event.preventDefault()
+        event.returnValue = ''
+      }
     }
     window.addEventListener('beforeunload', flush)
     return () => window.removeEventListener('beforeunload', flush)
@@ -360,6 +270,7 @@ export default function App() {
   const lastSelectionRef = useRef(null)
 
   const [headings, setHeadings] = useState([])
+  const [treeOpen, setTreeOpen] = useState(true)
   const [activeHeadingIdx, setActiveHeadingIdx] = useState(-1)
   // 每个文档记忆的视图位置（光标 pos + 滚动 top），切换时恢复，不丢阅读/编辑进度
   const viewPosByDoc = useRef({})  // { [docId]: { pos, scrollTop } }
@@ -367,9 +278,8 @@ export default function App() {
 
   // ---------- 分组 ----------
   const [groups, setGroups] = useState(loadGroups)
+  const groupsRef = useRef(groups)
   const [editingGroupId, setEditingGroupId] = useState(null)
-  // 侧边栏标题树展开状态（点击已打开的文档可收起）
-  const [treeOpen, setTreeOpen] = useState(true)
 
   // ---------- IDB bootstrap + 崩溃恢复 ----------
   const [recoveryItems, setRecoveryItems] = useState([])
@@ -383,33 +293,41 @@ export default function App() {
       try {
         await bootstrapStorage()
         if (cancelled) return
-        // 加载以 localStorage 全文为唯一事实源（每次输入同步直写，始终最新且可靠），
-        // IDB 仅在 localStorage 缺失时补充——绝不拿 IDB 旧数据覆盖 localStorage 新数据。
-        let nextDocs = loadDocsLocalSync()
-        if (!nextDocs.length) {
-          const s = idbStorage()
-          const loaded = await withTimeout((async () => {
-            const ids = (await s.getAllDocs()).map((d) => d.id)
-            const out = []
-            for (const id of ids) {
-              const doc = await s.getDoc(id)
-              if (doc) out.push(doc)
-            }
-            return out
-          })(), 4000, null)
-          if (loaded && loaded.length) nextDocs = loaded
+        let nextDocs = await loadDocumentSnapshot()
+        if (cancelled) return
+        // 欢迎页只在全文读取完成后创建，绝不将侧栏元数据当正文写回。
+        if (localStorage.getItem(WELCOME_SEED_KEY) !== '1') {
+          if (!nextDocs.some((doc) => doc.isWelcome)) {
+            nextDocs = [createDoc('欢迎使用 TDocs', WELCOME_HTML, { pinned: true, isWelcome: true }), ...nextDocs]
+          }
+          const savedAt = nextSnapshotTimestamp()
+          const localOk = saveDocsLocalSync(nextDocs, savedAt)
+          const result = await tryWriteDocs(nextDocs, savedAt)
+          if (!localOk && !result?.ok) throw new Error('无法保存初始文档，请检查磁盘空间后重试。')
+          localStorage.setItem(WELCOME_SEED_KEY, '1')
         }
         if (cancelled) return
-        if (nextDocs.length) {
-          nextDocs.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-          // 确保欢迎文件始终在最前
-          const welcome = nextDocs.find((d) => d.isWelcome)
-          if (welcome) {
-            nextDocs = [welcome, ...nextDocs.filter((d) => d.id !== welcome.id)]
-          }
-          setDocs(nextDocs)
-          docsRef.current = nextDocs
+        const library = await synchronizeDocumentLibrary(nextDocs, loadGroups())
+        if (cancelled) return
+        nextDocs = library.docs
+        groupsRef.current = library.groups
+        setGroups(library.groups)
+        saveGroups(library.groups)
+        if (!library.result.ok) {
+          setLibraryProblems(library.result.errors)
+          setFileNotice(library.result.errors.map((item) => item.error).join('\n'))
         }
+        const librarySavedAt = nextSnapshotTimestamp()
+        saveDocsLocalSync(nextDocs, librarySavedAt)
+        await tryWriteDocs(nextDocs, librarySavedAt)
+        nextDocs.sort((a, b) => Number(Boolean(b.isWelcome)) - Number(Boolean(a.isWelcome)) || (b.updatedAt || 0) - (a.updatedAt || 0))
+        setDocs(nextDocs)
+        docsRef.current = nextDocs
+        setActiveId((id) => nextDocs.some((doc) => doc.id === id) ? id : nextDocs[0]?.id || null)
+        storageReadyRef.current = true
+        lastSavedRef.current = true
+        setStorageReady(true)
+        setSaveState(library.result.ok ? 'saved' : 'failed')
         // 恢复快照（读取受超时保护，IDB 卡死时跳过）
         const s2 = idbStorage()
         const recs = await withTimeout(s2.listRecoveries(), 2000, null)
@@ -420,46 +338,15 @@ export default function App() {
           setRecoveryPanelOpen(true)
         }
       } catch (err) {
-        // 全链路失败的最后兜底：localStorage 全文
         if (!cancelled) {
-          const legacy = loadDocsLocalSync()
-          if (legacy.length) {
-            legacy.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-            setDocs(legacy)
-            docsRef.current = legacy
-          }
+          setStartupError('文档读取失败。请重试，原有数据已保留。')
+          setSaveState('failed')
         }
-        // eslint-disable-next-line no-console
-        console.warn('TDocs 启动时无法同步 IndexedDB，已回退 localStorage', err)
+        console.warn('TDocs 文档读取失败', err)
       }
     })()
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  // IDB 启动期心跳：bootstrap 完成后主动读一次确认存储健康；
-  // 避免某些场景下 “未输入也保持保存失败” 的偏差。
-  useEffect(() => {
-    let cancelled = false
-    ;(async () => {
-      try {
-        await bootstrapStorage()
-        if (cancelled) return
-        const current = await withTimeout(idbStorage().getAllDocs(), 3000, null)
-        if (Array.isArray(current)) {
-          // IDB 可用：明确为 saved，避免初始化状态与实际不一致
-          setSaveState('saved')
-        } else {
-          // IDB 超时/不可用：localStorage 直写已保底，UI 不应报错
-          setSaveState('saved')
-        }
-      } catch (err) {
-        // eslint-disable-next-line no-console
-        console.error('TDocs 启动检查 IndexedDB 失败', err)
-        setSaveState('failed')
-      }
-    })()
-    return () => { cancelled = true }
   }, [])
 
   // ---------- 字号缩放（⌘/Ctrl + 滚轮） ----------
@@ -478,13 +365,40 @@ export default function App() {
   // 必须在“拿到 IDB 返回”之后再 setSaveState，避免假保存。
   // 必须提前声明：多个 useCallback 在闭包里引用它，提前定义可避免 TDZ。
   const persist = useCallback((next) => {
+    if (!storageReadyRef.current) return Promise.resolve(false)
     setDocs(next)
     docsRef.current = next
-    // 改名/删除/恢复版本等也同步直写 localStorage（a18c8f2 同款可靠逻辑）
-    const lsOk = saveDocsLocalSync(next)
-    setSaveState(lsOk ? 'saved' : 'failed')
-    // IDB 后台备份，失败不影响状态
-    tryWriteDocs(next).catch(() => {})
+    const sequence = ++saveSequenceRef.current
+    const savedAt = nextSnapshotTimestamp()
+    const lsOk = saveDocsLocalSync(next, savedAt)
+    lastSavedRef.current = lsOk
+    setSaveState('saving')
+    const databaseWrite = tryWriteDocs(next, savedAt)
+    const groupSnapshot = groupsRef.current
+    return libraryQueueRef.current(async () => {
+      const result = await databaseWrite
+      const library = await synchronizeDocumentLibrary(next, groupSnapshot)
+      let localOk = lsOk || Boolean(result?.ok)
+      if (sequence === saveSequenceRef.current) {
+        // A slower file save must never replace typing from a newer snapshot.
+        setDocs(library.docs)
+        docsRef.current = library.docs
+        groupsRef.current = library.groups
+        setGroups(library.groups)
+        saveGroups(library.groups)
+        const metadataAt = nextSnapshotTimestamp()
+        const metadataLocalOk = saveDocsLocalSync(library.docs, metadataAt)
+        const metadataResult = await tryWriteDocs(library.docs, metadataAt)
+        localOk = metadataLocalOk || Boolean(metadataResult?.ok) || localOk
+        if (sequence === saveSequenceRef.current) {
+          lastSavedRef.current = localOk
+          setSaveState(localOk && library.result.ok ? 'saved' : 'failed')
+          setLibraryProblems(library.result.errors)
+          if (!library.result.ok) setFileNotice(library.result.errors.map((item) => `${item.title || '文档'}：${item.error}`).join('\n'))
+        }
+      }
+      return localOk && library.result.ok
+    })
   }, [])
 
   // 重试最后一次失败：用最新快照重新走一次保存
@@ -514,7 +428,7 @@ export default function App() {
     } else {
       next = [normalizeDocImported(incoming), ...docs]
     }
-    await persist(next)
+    if (!await persist(next)) return
     setActiveId(item.id)
     setEditor(null)
     setHeadings([])
@@ -746,6 +660,7 @@ export default function App() {
     persist([doc, ...docs])
     captureViewPos()  // 新建文档前记住当前文档位置，切回可恢复
     setActiveId(doc.id)
+    setTreeOpen(true)
     setEditor(null)
     setHeadings([])
     // 为未保存内容做 recovery 占位；真实写入启动后会被覆盖
@@ -756,32 +671,25 @@ export default function App() {
 
   const handleSelect = (id) => {
     if (id !== activeId && activeDoc) {
-      // 内容每击键已同步落盘 localStorage，切换不会丢；清除该文档的 recovery 残留，
-      // 避免下次启动误弹恢复面板（版本快照仍由 saveVersionSnapshot 保留）
+      // 仅在当前快照已保存时清除恢复记录；版本历史另外保留。
       captureViewPos()
-      if (idbStorage().isUsable) {
+      if (lastSavedRef.current && idbStorage().isUsable) {
         idbStorage().deleteRecovery(activeDoc.id).catch(() => {})
       }
-      saveVersionSnapshot(activeDoc, { label: '切换前版本' }).catch(() => {})
+      if (!activeDoc.filePath) saveVersionSnapshot(activeDoc, { label: '切换前版本' }).catch(() => {})
     }
-    if (id === activeId) {
-      // 再次点击当前文档：展开/收起标题树
-      setTreeOpen((v) => !v)
-      return
-    }
+    if (id === activeId) { setTreeOpen(value => !value); return }
+    setTreeOpen(true)
     setActiveId(id)
     setEditor(null)
     setHeadings([])
-    setTreeOpen(true)
     // 刷新“最近修改的快照”面板（如果用户手动重新检查）
     lastRecoveryVersionRef.current += 1
   }
 
   const handleContentChange = useCallback(
     (html) => {
-      // 保存主路径对齐 a18c8f2 的可靠模式：localStorage 同步直写是唯一事实源，
-      // IDB 只是后台异步备份（失败/卡死不影响保存状态，绝不回灌旧数据）。
-      // 用 docsRef 取最新快照（避免 updater 与外部异步写的闭包竞态——旧内容覆盖新内容）。
+      if (!storageReadyRef.current) return
       const now = Date.now()
       let changedDoc = null
       const next = docsRef.current.map((d) => {
@@ -790,30 +698,24 @@ export default function App() {
         changedDoc = updated
         return updated
       })
-      docsRef.current = next
-      setDocs(next)
-      // 同步直写 localStorage（初始版核心：打了字就落盘）
-      const lsOk = saveDocsLocalSync(next)
+      persist(next)
       // 版本快照（5 分钟节流）
       const lastCheckpoint = versionCheckpointRef.current.get(activeId) || 0
       if (changedDoc && now - lastCheckpoint >= 5 * 60 * 1000) {
         versionCheckpointRef.current.set(activeId, now)
         saveVersionSnapshot(changedDoc, { label: '自动版本' }).catch(() => {})
       }
-      // recovery（IDB 增强，失败无害）。localStorage 已同步落盘，此记录无需保留——
-      // 立即删除，避免正常退出后下次启动误弹“恢复”面板。
-      if (changedDoc && idbStorage().isUsable) {
+      // 同步副本已成功保存时才清理旧恢复记录。
+      if (changedDoc && lastSavedRef.current && idbStorage().isUsable) {
         idbStorage().deleteRecovery(changedDoc.id).catch(() => {})
       }
-      // 保存状态以 localStorage 为准；IDB 备份失败不误报
-      setSaveState(lsOk ? 'saved' : 'failed')
-      tryWriteDocs(next).catch(() => {})
+
     },
-    [activeId],
+    [activeId, persist],
   )
 
   const handleTitleChange = (title) => {
-    persist(docs.map((d) => (d.id === activeId ? { ...d, title, autoTitle: false, updatedAt: Date.now() } : d)))
+    persist(docsRef.current.map((d) => (d.id === activeId ? { ...d, title, autoTitle: false, updatedAt: Date.now() } : d)))
   }
 
   const handleRestoreVersion = (version) => {
@@ -835,19 +737,30 @@ export default function App() {
     setModal({
       type: 'delete',
       doc,
-      confirm: () => {
-        const next = docs.filter((d) => d.id !== doc.id)
-        persist(next)
-        if (activeId === doc.id) {
-          captureViewPos()  // 删除当前文档前记住（虽然后续可能不再访问，保持一致）
-          setActiveId(next[0]?.id || null)
-          setEditor(null)
+      confirm: async () => {
+        if (deletingDocRef.current) return
+        deletingDocRef.current = true
+        const current = docsRef.current.find((item) => item.id === doc.id)
+        try {
+          const next = docsRef.current.filter((d) => d.id !== doc.id)
+          if (await persist(next) !== true) throw new Error('文档列表尚未保存，文件已保留，请重试。')
+          if (!doc.filePath && !doc.isWelcome && window.tdocs?.removeLibraryDocument) {
+            const removed = await window.tdocs.removeLibraryDocument(doc.id)
+            if (!removed.ok) throw new Error(removed.error)
+          }
+          if (activeIdRef.current === doc.id) {
+            captureViewPos()
+            setActiveId(docsRef.current[0]?.id || null)
+            setEditor(null)
+          }
+          if (idbStorage().isUsable) idbStorage().deleteRecovery(doc.id).catch(() => {})
+        } catch (error) {
+          if (current && !docsRef.current.some((item) => item.id === doc.id)) await persist([current, ...docsRef.current])
+          setFileNotice(`未能删除文档：${error.message}`)
+        } finally {
+          deletingDocRef.current = false
+          setModal(null)
         }
-        if (idbStorage().isUsable) {
-          idbStorage().deleteRecovery(doc.id).catch(() => {})
-          idbStorage().deleteDoc(doc.id).catch(() => {})
-        }
-        setModal(null)
       },
     })
   }
@@ -855,7 +768,7 @@ export default function App() {
   // 文件重命名：直接原处内联编辑后提交
   const doRenameDoc = (doc, name) => {
     const fallback = '无标题文档'
-    persist(docs.map((d) => (d.id === doc.id ? { ...d, title: name?.trim() || fallback, autoTitle: false, updatedAt: Date.now() } : d)))
+    persist(docsRef.current.map((d) => (d.id === doc.id ? { ...d, title: name?.trim() || fallback, autoTitle: false, updatedAt: Date.now() } : d)))
   }
 
   const handleTogglePin = (doc) => {
@@ -863,9 +776,11 @@ export default function App() {
   }
 
   // ---------- 分组操作 ----------
-  const persistGroups = (next) => {
+  const persistGroups = (next, nextDocs = docsRef.current) => {
+    groupsRef.current = next
     setGroups(next)
     saveGroups(next)
+    return persist(nextDocs)
   }
 
   const handleToggleGroupPin = (group) => {
@@ -904,15 +819,20 @@ export default function App() {
       type: 'deleteGroup',
       group,
       confirm: () => {
-        persistGroups(groups.filter((g) => g.id !== group.id))
-        persist(docs.map((d) => (d.group === group.id ? { ...d, group: '' } : d)))
+        persistGroups(groupsRef.current.filter((g) => g.id !== group.id), docsRef.current.map((d) => (d.group === group.id ? { ...d, group: '' } : d)))
         setModal(null)
       },
     })
   }
 
   const handleMoveDoc = (docId, groupId) => {
-    persist(docs.map((d) => (d.id === docId ? { ...d, group: groupId } : d)))
+    persist(docsRef.current.map((d) => (d.id === docId && !d.filePath ? { ...d, group: groupId } : d)))
+  }
+
+  const handleRevealGroup = async (group) => {
+    if (!await persist(docsRef.current)) return
+    const result = group ? await window.tdocs?.openLibraryGroup(group.id) : await window.tdocs?.openDataFolder()
+    if (result && !result.ok) setFileNotice(result.error)
   }
 
   // 文件拖出窗口 → 导出为本地 HTML 文件（系统拖拽）
@@ -922,42 +842,225 @@ export default function App() {
     } catch { /* 拖出导出失败时静默 */ }
   }
 
-  // 外部文件 → 文档（支持 md/txt/html）
-  const importFiles = (files) => {
-    if (!files?.length) return
+  // Merge into the latest snapshot: dialogs and Finder events can finish after
+  // the user has edited, switched or opened another document.
+  const importFiles = (result) => {
+    setFileNotice('')
+    setFileNoticePath('')
+    const files = Array.isArray(result) ? result : result?.files || []
+    if (result?.errors?.length) setFileNotice(result.errors.map((e) => `${e.name}：${e.error}`).join('\n'))
+    if (!files.length) return
     const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
-    const newDocs = files.map((f) => {
-      const title = String(f.name || '未命名').replace(/\.(md|markdown|txt|html?)$/i, '') || '未命名'
+    let next = [...docsRef.current]
+    let firstId
+    for (const f of files) {
+      const existing = f.filePath && next.find((d) => d.id === f.libraryId || (d.filePath || d.libraryPath || d.sourcePath) === f.filePath)
+      if (existing) {
+        firstId ||= existing.id
+        if (existing.filePath && existing.markdown === existing.savedMarkdown) {
+          next = next.map((d) => d.id === existing.id ? { ...d, ...markdownFileFields(f) } : d)
+        } else if (existing.filePath && f.revision !== existing.fileRevision) {
+          setFileNotice('磁盘文件已有变化；已保留当前未写回的草稿。可另存为新文件，或点击“重新读取”载入磁盘版本。')
+        }
+        continue
+      }
+      const title = String(f.name || '未命名').replace(/\.(md|markdown|mdown|txt|html?)$/i, '') || '未命名'
       let content = ''
-      if (/\.(md|markdown)$/i.test(f.name)) content = renderMarkdown(f.content)
+      if (/\.(md|markdown|mdown)$/i.test(f.name)) content = renderMarkdown(f.content)
       else if (/\.(html?)$/i.test(f.name)) content = f.content
       else content = String(f.content).split(/\r?\n/).map((l) => `<p>${esc(l)}</p>`).join('')
-      return { ...createDoc(title, content, { kind: activeDoc?.kind || 'document', paper: activeDoc?.paper || 'a4' }), group: '' }
-    })
-    persist([...newDocs, ...docs])
-    captureViewPos()  // 打开多文档前记住当前文档位置
-    setActiveId(newDocs[0].id)
+      const doc = { ...createDoc(title, content), group: '',
+        ...(f.isMarkdown && f.filePath ? markdownFileFields(f) : { sourcePath: f.filePath || '' }),
+      }
+      next.unshift(doc)
+      firstId ||= doc.id
+    }
+    persist(next)
+    captureViewPos()
+    setActiveId(firstId)
+    editorRef.current = null
     setEditor(null)
     setHeadings([])
+    setShowOutline(false)
+    setShowVersionHistory(false)
   }
 
-  // 从系统对话框打开本地文件
   const handleOpenFiles = async () => {
-    const files = await window.tdocs?.openFiles?.()
-    importFiles(files)
+    if (fileDialogRef.current) return
+    fileDialogRef.current = true
+    try {
+      setFileNotice('')
+      setFileNoticePath('')
+      importFiles(await window.tdocs?.openFiles?.())
+    } catch (error) { setFileNotice(`打开失败：${error.message}`) }
+    finally { fileDialogRef.current = false }
   }
 
-  // 外部文件拖入窗口任意位置 → 导入（应用内拖拽不受影响）
-  const handleWindowDrop = (e) => {
-    const docId = e.dataTransfer.getData('text/tdocs-doc')
-    if (docId) return // 应用内拖拽，交给文件夹 drop 处理
-    const files = [...(e.dataTransfer.files || [])]
-      .filter((f) => /\.(md|markdown|txt|html?)$/i.test(f.name))
-      .map((f) => ({ name: f.name, read: f.text() }))
+  // Capture before ProseMirror: dropping a document opens it, without also
+  // inserting its contents into whichever document happened to be selected.
+  const handleWindowDrop = async (e) => {
+    if (e.dataTransfer.getData('text/tdocs-doc')) return
+    const files = [...(e.dataTransfer.files || [])].filter((f) => /\.(md|markdown|mdown|txt|html?)$/i.test(f.name))
     if (!files.length) return
     e.preventDefault()
-    Promise.all(files.map(async (f) => ({ name: f.name, content: await f.read }))).then(importFiles)
+    e.stopPropagation()
+    try {
+      if (window.tdocs?.openDroppedFiles) importFiles(await window.tdocs.openDroppedFiles(files))
+      else importFiles(await Promise.all(files.map(async (f) => ({ name: f.name, content: await f.text() }))))
+    } catch (error) { setFileNotice(`打开失败：${error.message}`) }
   }
+
+  const handleMarkdownChange = (text) => {
+    const id = activeIdRef.current
+    persist(docsRef.current.map((d) => d.id === id ? { ...d, markdown: text, content: renderMarkdown(text), updatedAt: Date.now() } : d))
+  }
+
+  const handleRevealFile = async (doc = docsRef.current.find((d) => d.id === activeIdRef.current)) => {
+    setFileNotice('')
+    setFileNoticePath('')
+    try {
+      if (doc && !doc.filePath && !doc.isWelcome) await persist(docsRef.current)
+      const result = doc?.filePath ? await window.tdocs?.revealFile(doc.filePath)
+        : doc && !doc.isWelcome ? await window.tdocs?.revealLibraryDocument(doc.id)
+          : await window.tdocs?.openDataFolder()
+      if (result?.error) setFileNotice(result.error)
+    } catch (error) { setFileNotice(`无法显示位置：${error.message}`) }
+  }
+
+  const handleSaveFile = async (saveAs = false, selectedDoc) => {
+    const doc = selectedDoc || docsRef.current.find((d) => d.id === activeIdRef.current)
+    if (!doc || fileSavingRef.current) return
+    if (!window.tdocs?.saveMarkdownAs) { exportMarkdown(doc.title, doc.content); return }
+    if (!saveAs && !doc.filePath) { await persist(docsRef.current); return }
+    fileSavingRef.current = true
+    setFileSaving(true)
+    setFileNotice('')
+    setFileNoticePath('')
+    const content = doc.filePath ? doc.markdown : documentToMarkdown(doc.title, doc.content)
+    try {
+      const payload = { title: doc.title, content, filePath: doc.filePath, revision: doc.fileRevision,
+        otherOpenPaths: docsRef.current.flatMap((d) => [d.id !== doc.id ? d.filePath : '', d.libraryPath]).filter(Boolean) }
+      const result = saveAs || !doc.filePath
+        ? await window.tdocs.saveMarkdownAs(payload)
+        : await window.tdocs.saveMarkdownFile(payload)
+      if (result.canceled) return
+      if (!result.ok) { setFileNotice(result.error); return }
+      const file = result.file
+      if (doc.filePath) {
+        // Typing and document switches are allowed while disk I/O is pending.
+        // Mark only the submitted text saved; never replace the newer draft.
+        await persist(docsRef.current.map((d) => d.id === doc.id ? {
+          ...d, title: file.name.replace(/\.(md|markdown|mdown)$/i, ''),
+          filePath: file.filePath, fileRevision: file.revision, fileBaseUrl: file.baseUrl, savedMarkdown: content,
+        } : d))
+      } else {
+        setFileNotice(`已另存为：${file.filePath}`)
+        setFileNoticePath(file.filePath)
+      }
+    } catch (error) { setFileNotice(`保存失败：${error.message}`) }
+    finally { fileSavingRef.current = false; setFileSaving(false) }
+  }
+
+  const handleReloadFile = async () => {
+    const doc = docsRef.current.find((d) => d.id === activeIdRef.current)
+    if (!doc?.filePath || fileSavingRef.current) return
+    try {
+      if (doc.markdown !== doc.savedMarkdown && !await window.tdocs.confirmFileReload()) return
+      const result = await window.tdocs.refreshFile(doc.filePath)
+      if (result.errors?.length) { setFileNotice(result.errors[0].error); return }
+      // If more typing happened during the read, keep those new edits.
+      const latest = docsRef.current.find((d) => d.id === doc.id)
+      if (!latest || latest.markdown !== doc.markdown || latest.filePath !== doc.filePath) return
+      await persist(docsRef.current.map((d) => d.id === doc.id ? { ...d, ...markdownFileFields(result.files[0]) } : d))
+      setFileNotice('已读取磁盘中的最新内容。')
+    } catch (error) { setFileNotice(`重新读取失败：${error.message}`) }
+  }
+
+  const handleReadLibraryFile = async () => {
+    const doc = docsRef.current.find((d) => d.id === activeIdRef.current)
+    if (!doc || doc.filePath || !await window.tdocs.confirmFileReload()) return
+    const result = await window.tdocs.readLibraryDocument(doc.id)
+    if (!result.ok) { setFileNotice(result.error); return }
+    const current = docsRef.current.find((d) => d.id === doc.id)
+    if (!current || current.content !== doc.content || current.title !== doc.title) {
+      setFileNotice('读取期间有新的编辑，已保留草稿，请重试。')
+      return
+    }
+    await saveVersionSnapshot(current, { label: '读取磁盘前版本', force: true })
+    await persist(docsRef.current.map((d) => d.id === doc.id ? { ...d, ...markdownFileFields(result.file) } : d))
+    setFileNotice('已读取磁盘原文。使用源码或预览查看，⌘S 保存回该文件。')
+  }
+
+  fileActionsRef.current = { open: handleOpenFiles, save: () => handleSaveFile(), saveAs: () => handleSaveFile(true),
+    reveal: () => handleRevealFile(), dataFolder: () => handleRevealFile(null), files: importFiles }
+  useEffect(() => {
+    // Native menu accelerators normally consume these first. Handle any key
+    // events delivered to the web editor too (and suppress browser Save Page).
+    const onKey = (event) => {
+      if (!storageReadyRef.current || !(event.metaKey || event.ctrlKey) || event.altKey || event.isComposing) return
+      const key = event.key.toLowerCase()
+      const command = key === 'o' ? 'open' : key === 's' ? (event.shiftKey ? 'saveAs' : 'save')
+        : key === 'r' && event.shiftKey ? 'reveal' : null
+      if (!command) return
+      event.preventDefault()
+      if (!event.repeat) fileActionsRef.current[command]?.()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+  useEffect(() => {
+    if (!storageReady || !window.tdocs?.takeFileEvents) return undefined
+    let stopped = false, running = false, requested = false
+    const drain = async () => {
+      requested = true
+      if (running) return
+      running = true
+      try {
+        while (requested && !stopped) {
+          requested = false
+          for (const event of await window.tdocs.takeFileEvents()) {
+            if (event.kind === 'files') fileActionsRef.current.files(event)
+            else await fileActionsRef.current[event.command]?.()
+          }
+        }
+      } catch (error) { setFileNotice(`文件操作失败：${error.message}`) }
+      finally { running = false }
+    }
+    const unsubscribe = window.tdocs.onFileEvents(drain)
+    drain()
+    return () => { stopped = true; unsubscribe?.() }
+  }, [storageReady])
+
+  // Refresh clean files when returning from another editor. Dirty drafts keep
+  // their original revision, so Cmd+S can detect an external edit reliably.
+  useEffect(() => {
+    if (!storageReady || !activeDoc?.filePath) return undefined
+    let cancelled = false
+    const refresh = async () => {
+      const doc = docsRef.current.find((d) => d.id === activeId)
+      if (!doc?.filePath || doc.markdown !== doc.savedMarkdown || fileSavingRef.current) return
+      try {
+        const result = await window.tdocs.refreshFile(doc.filePath)
+        if (cancelled) return
+        if (result.errors?.length) { setFileNotice(result.errors[0].error); return }
+        const file = result.files[0]
+        const current = docsRef.current.find((d) => d.id === doc.id)
+        if (file && current?.fileRevision === doc.fileRevision && current.markdown === current.savedMarkdown && file.revision !== current.fileRevision) {
+          persist(docsRef.current.map((d) => d.id === doc.id ? { ...d, ...markdownFileFields(file) } : d))
+        }
+      } catch (error) { if (!cancelled) setFileNotice(`读取文件失败：${error.message}`) }
+    }
+    refresh()
+    window.addEventListener('focus', refresh)
+    return () => { cancelled = true; window.removeEventListener('focus', refresh) }
+  }, [storageReady, activeId, activeDoc?.filePath, persist])
+
+  useEffect(() => {
+    if (!storageReady || activeDoc?.filePath || activeDoc?.isWelcome) return undefined
+    const refresh = () => persist(docsRef.current)
+    window.addEventListener('focus', refresh)
+    return () => window.removeEventListener('focus', refresh)
+  }, [storageReady, activeId, activeDoc?.filePath, activeDoc?.isWelcome, persist])
 
   // 文件夹拖拽排序：把 gid 移到 targetId 前面
   const handleReorderGroups = (gid, targetId) => {
@@ -1061,7 +1164,7 @@ export default function App() {
     if (!activeDoc) return
     const title = activeDoc.title || '无标题文档'
     if (kind === 'html') exportHtml(title, activeDoc.content)
-    else if (kind === 'md') exportMarkdown(title, activeDoc.content)
+    else if (kind === 'md') await handleSaveFile(true)
     else if (kind === 'txt') exportText(title, stripHtml(activeDoc.content))
     else if (kind === 'docx') await exportDocx(title, activeDoc.content)
     else if (kind === 'epub') await exportEpub(title, activeDoc.content)
@@ -1100,19 +1203,6 @@ export default function App() {
     return () => window.removeEventListener('click', close)
   }, [showExportMenu, zoomMenuOpen])
 
-  // 窗口过窄时自动收起侧边栏大纲树，避免页面被挤压遮挡
-  useEffect(() => {
-    const onResize = () => {
-      const main = mainRef.current
-      if (!main) return
-      const w = main.clientWidth
-      if (w < 700) setTreeOpen(false)
-      else setTreeOpen(true)
-    }
-    onResize()
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [])
   const handleOutlineJump = (i) => {
     setActiveHeadingIdx(i)
     jumpSuppressRef.current = Date.now() + 900
@@ -1147,9 +1237,12 @@ export default function App() {
     if (!activeDoc) return
     const canvas = document.querySelector('.canvas')
     if (!canvas) return
-    const onScroll = () => {
+    let frame = 0
+    const updateScrolledHeading = () => {
+      frame = 0
       if (Date.now() < jumpSuppressRef.current) return
-      const els = document.querySelectorAll('.editor-content h1, .editor-content h2, .editor-content h3, .editor-content h4, .editor-content h5, .editor-content h6')
+      const els = Array.from(editor?.view?.dom?.querySelectorAll('h1, h2, h3, h4, h5, h6') || [])
+        .filter(el => el.textContent.trim())
       if (!els.length) {
         setActiveHeadingIdx(-1)
         return
@@ -1159,16 +1252,32 @@ export default function App() {
         setActiveHeadingIdx(els.length - 1)
         return
       }
-      let idx = -1
-      els.forEach((el, i) => {
-        if (el.getBoundingClientRect().top < 140) idx = i
-      })
-      setActiveHeadingIdx(idx)
+      // Heading jumps stop 20px below the canvas; allow fractional scroll rounding.
+      const top = canvas.getBoundingClientRect().top + 22
+      let low = 0, high = els.length
+      while (low < high) {
+        const mid = (low + high) >>> 1
+        if (els[mid].getBoundingClientRect().top <= top) low = mid + 1
+        else high = mid
+      }
+      setActiveHeadingIdx(low - 1)
+    }
+    const onScroll = () => {
+      if (!frame) frame = requestAnimationFrame(updateScrolledHeading)
     }
     canvas.addEventListener('scroll', onScroll, { passive: true })
-    onScroll()
-    return () => canvas.removeEventListener('scroll', onScroll)
-  }, [activeDoc, headings.length])
+    // Initial highlighting comes from the cursor effect above. Measuring every
+    // heading here would force a full layout before the editor's first paint.
+    return () => { canvas.removeEventListener('scroll', onScroll); cancelAnimationFrame(frame) }
+  }, [activeDoc?.id, headings.length, editor])
+
+  if (!storageReady) {
+    return <div className="startup-status" role="status" style={{ padding: 48 }}>
+      <h2>TDocs</h2>
+      <p>{startupError || '正在读取本地文档…'}</p>
+      {startupError && <button className="btn" onClick={() => location.reload()}>重新读取</button>}
+    </div>
+  }
 
   return (
     <div
@@ -1179,11 +1288,12 @@ export default function App() {
           e.preventDefault()
         }
       }}
-      onDrop={handleWindowDrop}
+      onDropCapture={handleWindowDrop}
     >
       {/* 顶部栏 */}
       <header className="topbar" onDoubleClick={handleTitlebarDoubleClick}>
-        <button className="icon-btn" data-tip="切换侧边栏" onClick={() => setSidebarCollapsed(!sidebarCollapsed)}>
+        <div className="topbar-navigation">
+        <button className="icon-btn" aria-label="切换侧边栏" data-tip="切换侧边栏" onClick={() => setSidebarCollapsed(!sidebarCollapsed)}>
           <Icon name="sidebar" />
         </button>
         <div className="brand">
@@ -1191,47 +1301,63 @@ export default function App() {
           <span>TDocs</span>
           <span className="brand-version" title="当前版本">v{__APP_VERSION__}</span>
         </div>
+        </div>
+        <div className="topbar-document">
+        <div className="document-title-row">
         <input
+          aria-label="文档名称"
           className="doc-title-input"
           value={activeDoc?.title || ''}
           placeholder="无标题文档"
           disabled={!activeDoc}
+          readOnly={Boolean(activeDoc?.filePath)}
+          title={activeDoc?.filePath || undefined}
           onChange={(e) => handleTitleChange(e.target.value)}
         />
-        {/* 中间留可拖动空白区，保证 macOS 双击最大化与窗口拖拽 */}
-        <div className="topbar-spacer" />
-        <div className="topbar-right">
           <span className={`save-status save-status-${saveState}${saveState === 'saving' ? ' saving' : ''}`}>
             <span className="dot" />
-            {saveState === 'saving' ? '保存中…' : saveState === 'failed' ? '保存失败' : '已保存'}
+            {saveState === 'saving' ? '保存中…' : saveState === 'failed' ? '保存失败' : activeDoc?.filePath && activeDoc.markdown !== activeDoc.savedMarkdown ? '草稿已保存' : '已保存'}
           </span>
           {saveState === 'failed' && (
             <button
               className="icon-btn save-retry-btn"
               onClick={retryPersist}
-              title="重新写入 IndexedDB"
+              title="重试保存文档"
               aria-label="重试保存"
             >
               <Icon name="retry" />
             </button>
           )}
+        </div>
+        </div>
+        {activeDoc && !activeDoc.filePath && !activeDoc.isWelcome && (
+          <button className="btn doc-location-btn" aria-label="存储位置" data-tip="在 Finder 中显示" onClick={() => handleRevealFile()}
+            title={activeDoc.libraryPath || '在 Finder 中选中当前文档'}>
+            <Icon name="folderOpen" size={15} /><span>存储位置</span>
+          </button>
+        )}
+        {/* 将文档位置与全局操作分开，空白区域保留原生拖动行为。 */}
+        <div className="topbar-divider" aria-hidden="true" />
+        <div className="topbar-right">
           <button
             className={`icon-btn${showFindReplace ? ' active' : ''}`}
+            aria-label="查找和替换"
             data-tip="查找和替换（⌘/Ctrl+F）"
             onClick={() => setShowFindReplace((value) => !value)}
           >
             <Icon name="search" />
           </button>
-          <button
+          {!activeDoc?.filePath && <button
             className={`icon-btn${showVersionHistory ? ' active' : ''}`}
+            aria-label="版本历史"
             data-tip="版本历史"
             onClick={() => { setShowOutline(false); setShowVersionHistory((value) => !value) }}
           >
             <Icon name="undo" />
-          </button>
+          </button>}
 
           {/* 设置统一使用中央分类窗口。 */}
-          <button className={`icon-btn${showSettings ? ' active' : ''}`} data-tip="设置" onClick={(e) => { e.stopPropagation(); closeAllMenus(); setShowSettings(true) }}>
+          <button className={`icon-btn${showSettings ? ' active' : ''}`} aria-label="设置" data-tip="设置" onClick={(e) => { e.stopPropagation(); closeAllMenus(); setShowSettings(true) }}>
             <Icon name="settings" />
           </button>
 
@@ -1272,6 +1398,18 @@ export default function App() {
         </div>
       </header>
 
+      {fileNotice && (
+        <div className="file-notice" role="status">
+          <span>{fileNotice}</span>
+          {fileNoticePath && <button className="btn" onClick={() => window.tdocs?.revealFile(fileNoticePath).catch(() => {})}>在 Finder 中显示</button>}
+          {libraryProblems.some((item) => item.id === activeId) && <>
+            <button className="btn" onClick={handleReadLibraryFile}>读取磁盘版本</button>
+            <button className="btn" onClick={() => handleSaveFile(true)}>另存为…</button>
+          </>}
+          <button className="icon-btn" aria-label="关闭文件提示" onClick={() => { setFileNotice(''); setFileNoticePath('') }}><Icon name="x" size={14} /></button>
+        </div>
+      )}
+
       {/* 主体 */}
       <div className="body">
         <Sidebar
@@ -1280,6 +1418,7 @@ export default function App() {
           activeId={activeId}
           collapsed={sidebarCollapsed}
           headings={headings}
+          editor={editor}
           onSelect={handleSelect}
           onCreate={handleCreate}
           onDelete={handleDelete}
@@ -1293,12 +1432,15 @@ export default function App() {
           editingGroupId={editingGroupId}
           onCommitGroupName={commitGroupName}
           onRenameDoc={doRenameDoc}
-          onSetHeadingLevel={setHeadingsLevel}
+          onSetHeadingLevel={(indexes, level) => setHeadingsLevel(editor, indexes, level)}
           onDragExport={handleDragExport}
           onReorderGroups={handleReorderGroups}
           onOpenFiles={handleOpenFiles}
+          onRevealFile={handleRevealFile}
+          onSaveFileAs={(doc) => handleSaveFile(true, doc)}
           onTogglePin={handleTogglePin}
           onToggleGroupPin={handleToggleGroupPin}
+          onRevealGroup={handleRevealGroup}
         />
 
         <main
@@ -1309,6 +1451,12 @@ export default function App() {
         >
           {activeDoc ? (
             <div className="main-col">
+              {activeDoc.filePath ? (
+                <MarkdownFileEditor key={activeDoc.id} doc={activeDoc} onChange={handleMarkdownChange}
+                  onSave={() => handleSaveFile()} onSaveAs={() => handleSaveFile(true)}
+                  onReveal={() => handleRevealFile()} onReload={handleReloadFile} saving={fileSaving}
+                  showFind={showFindReplace} onCloseFind={() => setShowFindReplace(false)} />
+              ) : (<>
               <Toolbar editor={editor} onAi={openAi} />
               {showFindReplace && (
                 <FindReplace editor={editor} onClose={() => setShowFindReplace(false)} />
@@ -1400,9 +1548,11 @@ export default function App() {
                   >
                     大纲 {headings.length ? `(${headings.length})` : ''}
                   </button>
-                  <span>自动保存 · 本地</span>
+                  <button className="statusbar-link" onClick={() => handleRevealFile()}
+                    title={activeDoc.libraryPath || '打开文档文件夹'}>{activeDoc.isWelcome ? '文档文件夹' : '自动保存 · Markdown 文件'}</button>
                 </div>
               </div>
+              </>)}
             </div>
           ) : (
             <div className="welcome">
@@ -1413,7 +1563,7 @@ export default function App() {
               </button>
             </div>
           )}
-          {showVersionHistory && activeDoc && (
+          {showVersionHistory && activeDoc && !activeDoc.filePath && (
             <VersionHistory
               doc={activeDoc}
               onRestore={handleRestoreVersion}
@@ -1433,7 +1583,7 @@ export default function App() {
             />
           )}
           {/* AI 内联 diff 接受卡片（Editor 内渲染，这里只传状态） */}
-          {activeDoc && showOutline && (
+          {activeDoc && !activeDoc.filePath && showOutline && (
             <Outline
               key={activeDoc.id}
               headings={headings}
@@ -1490,8 +1640,11 @@ export default function App() {
       {modal?.type === 'delete' && (
         <div className="modal-mask" onClick={() => setModal(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h3>删除文档</h3>
-            <p>确定删除「{modal.doc.title || '无标题文档'}」吗？此操作无法撤销。</p>
+            <h3>{modal.doc.filePath ? '移出文档列表' : '删除文档'}</h3>
+            <p>{modal.doc.filePath
+              ? `将「${modal.doc.title}」移出列表？磁盘原文件会保留，尚未写回文件的草稿修改将被移除。`
+              : modal.doc.isWelcome ? '删除欢迎文档？'
+                : `将「${modal.doc.title || '无标题文档'}」的文件移到废纸篓，并从列表中移除？`}</p>
             <div className="modal-actions">
               <button className="btn" onClick={() => setModal(null)}>取消</button>
               <button className="btn btn-danger" onClick={modal.confirm}>删除</button>

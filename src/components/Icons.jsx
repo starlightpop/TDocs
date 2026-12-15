@@ -8,6 +8,7 @@ const p = {
 }
 
 export const Icons = {
+  copy: (<svg viewBox="0 0 24 24" {...p}><rect x="8" y="8" width="12" height="13" rx="2" /><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3" /></svg>),
   plus: (
     <svg viewBox="0 0 24 24" {...p}><path d="M12 5v14M5 12h14" /></svg>
   ),

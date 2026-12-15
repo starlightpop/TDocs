@@ -1,0 +1,73 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { _electron as electron, expect } from '@playwright/test'
+import { mkdtemp, rm, mkdir } from 'node:fs/promises'
+import path from 'node:path'
+import os from 'node:os'
+test('恢复默认文件名首段建议及文件下标题树；正文标题快捷键可发现且正确执行', { timeout: 60000 }, async () => {
+  const profile = await mkdtemp(path.join(os.tmpdir(), 'tdocs-sidebar-compat-'))
+  const app = await electron.launch({ executablePath: process.env.TDOCS_TEST_EXE || path.join(process.cwd(), 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron'), args: process.env.TDOCS_TEST_EXE ? ['--tdocs-test'] : ['.', '--tdocs-test'], colorScheme: null, env: { ...process.env, ELECTRON_RUN_AS_NODE: '', TDOCS_USER_DATA: profile } })
+  try {
+    const page = await app.firstWindow()
+    await expect(page.locator('.save-status-saved')).toBeVisible()
+    await page.locator('.new-doc-button').click()
+    const body = page.locator('.ProseMirror')
+    await body.evaluate(el => el.editor.commands.setContent('<p></p><p>首段自动命名</p><h1>第一章</h1><p>完整正文</p><h1>第二章</h1><p>结尾</p>', true))
+    await expect(page.locator('.save-status-saved')).toBeVisible()
+    const row = page.locator('.doc-item.active')
+    await row.dblclick()
+    await expect(page.locator('.doc-rename-input')).toHaveValue('首段自动命名')
+    await page.locator('.doc-rename-input').press('Escape')
+    await expect(page.locator('.doc-title-input').first()).toHaveValue('无标题文档')
+    // A prior title edit can disable autoTitle while leaving the default name.
+    await page.locator('.doc-title-input').first().fill('无标题文档 ')
+    await page.locator('.doc-title-input').first().fill('无标题文档')
+    await expect(page.locator('.save-status-saved')).toBeVisible()
+    await row.dblclick()
+    await expect(page.locator('.doc-rename-input')).toHaveValue('首段自动命名')
+    await page.locator('.doc-rename-input').press('Enter')
+    await expect(page.locator('.doc-title-input').first()).toHaveValue('首段自动命名')
+    await row.dblclick()
+    await expect(page.locator('.doc-rename-input')).toHaveValue('首段自动命名')
+    await page.locator('.doc-rename-input').fill('手动名称')
+    await page.locator('.doc-rename-input').press('Enter')
+    await row.dblclick()
+    await expect(page.locator('.doc-rename-input')).toHaveValue('手动名称')
+    await page.locator('.doc-rename-input').press('Escape')
+    const tree = page.locator('.doc-item-wrap').filter({ has: row }).locator('.doc-heading-tree')
+    if (!(await tree.isVisible())) await row.click()
+    await expect(tree.locator('.doc-heading')).toHaveCount(2)
+    await row.click(); await expect(tree).toHaveCount(0)
+    await row.click(); await expect(tree).toBeVisible()
+    await expect(page.locator('.sidebar-outline')).toHaveCount(0)
+    await page.getByRole('button', { name: '大纲 (2)', exact: true }).click()
+    await expect(page.locator('.outline-panel')).toBeVisible()
+    await page.getByRole('button', { name: '关闭大纲', exact: true }).click()
+    await body.evaluate(el => el.editor.chain().focus().setTextSelection(3).run())
+    await body.focus()
+    for (const level of [1, 2, 3, 4, 5, 6]) {
+      await page.keyboard.press(`Meta+Alt+${level}`)
+      assert.equal(await body.evaluate(el => el.editor.state.selection.$from.parent.attrs.level), level)
+      await page.keyboard.press(`Meta+Alt+${level}`)
+      assert.equal(await body.evaluate(el => el.editor.state.selection.$from.parent.type.name), 'heading', '重复按快捷键仍应保持指定标题')
+    }
+    await page.keyboard.press('Meta+Alt+0')
+    assert.equal(await body.evaluate(el => el.editor.state.selection.$from.parent.type.name), 'paragraph')
+    await expect(body).toContainText('完整正文')
+    await body.evaluate(el => el.editor.commands.setTextSelection({ from: 1, to: el.editor.state.doc.child(0).nodeSize + el.editor.state.doc.child(1).nodeSize - 1 }))
+    await page.keyboard.press('Meta+Alt+2')
+    await expect(body.locator('h2')).toHaveCount(2)
+    await page.keyboard.press('Meta+Alt+0')
+    await expect(body.locator('h2')).toHaveCount(0)
+    await page.locator('.tb-block-btn').first().click()
+    await expect(page.locator('.block-menu')).toContainText('⌘⌥1')
+    await expect(page.locator('.block-menu')).toContainText('⌘⌥0')
+    await expect(page.locator('.bubble-wrap')).toBeHidden()
+    await mkdir('release/qa-0.2.18', { recursive: true })
+    await page.screenshot({ path: 'release/qa-0.2.18/restored-sidebar-shortcuts.png' })
+  } finally {
+    const timer = setTimeout(() => app.process().kill('SIGKILL'), 4000)
+    await app.close().catch(() => {}); clearTimeout(timer)
+    await rm(profile, { recursive: true, force: true })
+  }
+})

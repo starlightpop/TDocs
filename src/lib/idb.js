@@ -20,8 +20,15 @@ const STORE_IMAGES = 'images'
 // ---------- 抽象 driver：默认指向浏览器原生 IDB，可由 createStorage({driver}) 替换 ----------
 function createIDBDriver() {
   if (typeof indexedDB === 'undefined') return null
+  let dbPromise = null
   const open = () => new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION)
+    let settled = false
+    const timer = setTimeout(() => {
+      settled = true
+      dbPromise = null
+      reject(new DOMException('数据库打开超时', 'TimeoutError'))
+    }, 3000)
     req.onupgradeneeded = () => {
       const db = req.result
       if (!db.objectStoreNames.contains(STORE_DOCS)) db.createObjectStore(STORE_DOCS, { keyPath: 'id' })
@@ -29,70 +36,88 @@ function createIDBDriver() {
       if (!db.objectStoreNames.contains(STORE_RECOVERY)) db.createObjectStore(STORE_RECOVERY, { keyPath: 'id' })
       if (!db.objectStoreNames.contains(STORE_IMAGES)) db.createObjectStore(STORE_IMAGES, { keyPath: 'id' })
     }
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
+    req.onsuccess = () => {
+      clearTimeout(timer)
+      const db = req.result
+      if (settled) { db.close(); return }
+      settled = true
+      db.onversionchange = () => { db.close(); dbPromise = null }
+      db.onclose = () => { dbPromise = null }
+      resolve(db)
+    }
+    req.onerror = () => {
+      clearTimeout(timer)
+      if (settled) return
+      settled = true
+      dbPromise = null
+      reject(req.error)
+    }
   })
-
-  let dbPromise = null
   const ensure = () => {
     if (!dbPromise) dbPromise = open()
     return dbPromise
   }
 
-  const tx = (store, mode = 'readonly') => async () => {
+  // 请求成功仅代表操作已排队；事务提交完成后才能向调用方报告保存成功。
+  const transaction = async (stores, mode, run) => {
     const db = await ensure()
-    return db.transaction(store, mode).objectStore(store)
-  }
-
-  const get = (store) => async (key) => {
-    const s = await tx(store)()
     return new Promise((resolve, reject) => {
-      const req = s.get(key)
-      req.onsuccess = () => resolve(req.result || null)
-      req.onerror = () => reject(req.error)
+      const tx = db.transaction(stores, mode)
+      let result = true
+      let failure
+      const timer = setTimeout(() => {
+        failure = new DOMException('数据库事务超时', 'TimeoutError')
+        try { tx.abort() } catch { /* already finished */ }
+        db.close()
+        dbPromise = null
+        reject(failure)
+      }, 3000)
+      tx.oncomplete = () => { clearTimeout(timer); resolve(result) }
+      tx.onabort = () => { clearTimeout(timer); reject(failure || tx.error || new DOMException('事务已中止', 'AbortError')) }
+      tx.onerror = () => { failure ||= tx.error }
+      try {
+        run(tx, (value) => { result = value })
+      } catch (error) {
+        failure = error
+        tx.abort()
+      }
     })
   }
-  const put = (store) => async (value) => {
-    const s = await tx(store, 'readwrite')()
-    return new Promise((resolve, reject) => {
-      const req = s.put(value)
-      req.onsuccess = () => resolve(true)
-      req.onerror = () => reject(req.error)
-    })
-  }
-  const del = (store) => async (key) => {
-    const s = await tx(store, 'readwrite')()
-    return new Promise((resolve, reject) => {
-      const req = s.delete(key)
-      req.onsuccess = () => resolve(true)
-      req.onerror = () => reject(req.error)
-    })
-  }
-  const all = (store) => async () => {
-    const s = await tx(store)()
-    return new Promise((resolve, reject) => {
-      const req = s.getAll()
-      req.onsuccess = () => resolve(req.result || [])
-      req.onerror = () => reject(req.error)
-    })
-  }
-  const clear = (store) => async () => {
-    const s = await tx(store, 'readwrite')()
-    return new Promise((resolve, reject) => {
-      const req = s.clear()
-      req.onsuccess = () => resolve(true)
-      req.onerror = () => reject(req.error)
-    })
-  }
+  const get = (store) => (key) => transaction(store, 'readonly', (tx, done) => {
+    const req = tx.objectStore(store).get(key)
+    req.onsuccess = () => done(req.result ?? null)
+  })
+  const put = (store) => (value) => transaction(store, 'readwrite', (tx) => tx.objectStore(store).put(value))
+  const del = (store) => (key) => transaction(store, 'readwrite', (tx) => tx.objectStore(store).delete(key))
+  const all = (store) => () => transaction(store, 'readonly', (tx, done) => {
+    const req = tx.objectStore(store).getAll()
+    req.onsuccess = () => done(req.result || [])
+  })
+  const clear = (store) => () => transaction(store, 'readwrite', (tx) => tx.objectStore(store).clear())
+  const replaceDocs = (docs, savedAt = Date.now()) => transaction([STORE_DOCS, STORE_META], 'readwrite', (tx) => {
+    const store = tx.objectStore(STORE_DOCS)
+    store.clear()
+    for (const doc of docs) store.put(doc)
+    tx.objectStore(STORE_META).put({ key: 'docs.savedAt', value: savedAt })
+  })
+  const getSnapshot = () => transaction([STORE_DOCS, STORE_META], 'readonly', (tx, done) => {
+    const snapshot = { docs: [], savedAt: 0 }
+    const docs = tx.objectStore(STORE_DOCS).getAll()
+    const stamp = tx.objectStore(STORE_META).get('docs.savedAt')
+    docs.onsuccess = () => { snapshot.docs = docs.result; done(snapshot) }
+    stamp.onsuccess = () => { snapshot.savedAt = stamp.result?.value || 0; done(snapshot) }
+  })
 
   return {
     kind: 'idb',
+    replaceDocs,
+    getSnapshot,
     getDoc: get(STORE_DOCS),
     putDoc: (doc) => put(STORE_DOCS)(doc),
     deleteDoc: (id) => del(STORE_DOCS)(id),
     getAllDocs: all(STORE_DOCS),
     clearDocs: clear(STORE_DOCS),
-    getMeta: get(STORE_META),
+    getMeta: async (key) => (await get(STORE_META)(key))?.value ?? null,
     putMeta: (key, value) => put(STORE_META)({ key, value }),
     getMetaByKey: get(STORE_META),
     deleteMeta: (key) => del(STORE_META)(key),
@@ -112,6 +137,7 @@ function createIDBDriver() {
 
 // 内存 driver：用于 Node 测试 / SSR 等没有 IDB 的环境。键值映射 + Map 顺序。
 function createMemoryDriver() {
+  let savedAt = 0
   const docs = new Map()
   const meta = new Map()
   const recovery = new Map()
@@ -129,6 +155,15 @@ function createMemoryDriver() {
   const imgOps = pick(images)
   return {
     kind: 'memory',
+    getSnapshot: async () => ({ docs: Array.from(docs.values()), savedAt }),
+    replaceDocs: async (incoming, stamp = Date.now()) => {
+      const next = incoming.map((doc) => structuredClone(doc))
+      if (next.some((doc) => !doc.id)) throw new Error('文档缺少 id')
+      docs.clear()
+      savedAt = stamp
+      for (const doc of next) docs.set(doc.id, doc)
+      return true
+    },
     getDoc: docOps.get,
     putDoc: (v) => docOps.put({ ...v }),
     deleteDoc: docOps.delete,
@@ -165,6 +200,8 @@ export function createStorage(opts = {}) {
     driver,
     isUsable: Boolean(driver),
     setDoc: (doc) => driver.putDoc(doc),
+    replaceDocs: (docs, savedAt) => driver.replaceDocs(docs, savedAt),
+    getSnapshot: () => driver.getSnapshot(),
     getDoc: (id) => driver.getDoc(id),
     getAllDocs: () => driver.getAllDocs(),
     deleteDoc: (id) => driver.deleteDoc(id),

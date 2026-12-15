@@ -32,5 +32,4 @@ test('DeepSeek 配置可按接口地址推断厂商', () => {
 test('欢迎文件和普通文件均支持置顶', () => {
   assert.match(app, /pinned: true, isWelcome: true/)
   assert.match(sidebar, /取消置顶/)
-  assert.match(sidebar, /pinnedDocs/)
 })

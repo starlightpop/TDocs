@@ -1,395 +1,251 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import ChapterCopyButton from './ChapterCopyButton.jsx'
 import { Icon } from './Icons.jsx'
 import ContextMenu from './ContextMenu.jsx'
 import { formatTime, stripHtml } from '../lib/storage.js'
 
+const COLLAPSED_KEY = 'tdocs.sidebar.collapsedFolders'
+function readCollapsed() {
+  try { return new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]')) } catch { return new Set() }
+}
+
 export default function Sidebar({
-  docs, groups, activeId, collapsed, headings = [],
-  onSelect, onCreate, onRename, onDelete,
-  onMoveDoc, onAddGroup, onRenameGroup, onDeleteGroup,
+  docs, groups, activeId, collapsed, headings = [], editor, onSelect, onCreate, onDelete,
+  onMoveDoc, onAddGroup, onRenameGroup, onDeleteGroup, onRevealGroup,
   onJumpHeading, activeHeadingIdx = -1, treeOpen = true, editingGroupId, onCommitGroupName,
-  onRenameDoc, onSetHeadingLevel, onDragExport, onReorderGroups, onOpenFiles, onTogglePin, onToggleGroupPin,
+  onRenameDoc, onSetHeadingLevel, onReorderGroups, onOpenFiles, onTogglePin,
+  onToggleGroupPin, onRevealFile, onSaveFileAs,
 }) {
   const [query, setQuery] = useState('')
   const [ctxMenu, setCtxMenu] = useState(null)
-  const [collapsedGroups, setCollapsedGroups] = useState(() => new Set())
+  const [collapsedGroups, setCollapsedGroups] = useState(readCollapsed)
+  const [selectedGroup, setSelectedGroup] = useState('')
   const [editName, setEditName] = useState('')
-  // 侧边栏标题树多选
   const [headingSel, setHeadingSel] = useState(() => new Set())
-  // 拖拽高亮的文件夹
   const [dragOverGroupId, setDragOverGroupId] = useState(null)
-  // 文件内联重命名
   const [editingDocId, setEditingDocId] = useState(null)
   const [docEditName, setDocEditName] = useState('')
+  const editCancelled = useRef(false)
+  const listRef = useRef(null)
+  const [width, setWidth] = useState(() => Math.min(420, Math.max(240, Number(localStorage.getItem('tdocs.sidebar.width')) || 288)))
+  useEffect(() => { document.documentElement.style.setProperty('--library-sidebar-width', `${width}px`) }, [width])
+  const activeDoc = docs.find((doc) => doc.id === activeId)
+  const searching = Boolean(query.trim())
+  const groupName = (id) => groups.find((group) => group.id === id)?.name || '未分组'
+  const filtered = docs.filter((doc) => {
+    if (!searching) return true
+    const q = query.trim().toLocaleLowerCase()
+    return [doc.title, groupName(doc.group), stripHtml(doc.content)].some((text) => text.toLocaleLowerCase().includes(q))
+  }).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
+  const orderedGroups = [...groups].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
 
-  // 统一生成拖拽跟手卡片。
-  // 图标和文本只用必要信息，避免 Chromium 截图时出现“巨卡片 / 直角边”问题。
-  const DRAG_GHOST_SVG_DOC = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2h8l5 5v15H6z"/><path d="M14 2v5h5"/></svg>'
-  const DRAG_GHOST_SVG_FOLDER = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>'
-  const buildDragGhost = (label, kind) => {
-    const ghost = document.createElement('div')
-    ghost.className = 'drag-ghost'
-    const icon = document.createElement('span')
-    icon.className = 'drag-ghost-icon'
-    icon.innerHTML = kind === 'folder' ? DRAG_GHOST_SVG_FOLDER : DRAG_GHOST_SVG_DOC
-    const text = document.createElement('span')
-    text.className = 'drag-ghost-label'
-    text.textContent = label || '未命名'
-    ghost.appendChild(icon)
-    ghost.appendChild(text)
-    document.body.appendChild(ghost)
-    return ghost
-  }
-
-
-  // 进入内联编辑时初始化名称（新建或重命名文件夹）
   useEffect(() => {
     if (editingGroupId) {
-      const g = groups.find((x) => x.id === editingGroupId)
-      setEditName(g?.name || '')
+      setEditName(groups.find((group) => group.id === editingGroupId)?.name || '')
+      editCancelled.current = false
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingGroupId])
-
-  const searching = query.trim().length > 0
-  const filtered = docs.filter((d) => {
-    if (!searching) return true
-    const q = query.toLowerCase()
-    return d.title.toLowerCase().includes(q) || stripHtml(d.content).toLowerCase().includes(q)
-  }).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
-
-  const orderedGroups = [...groups].sort((a, b) => (
-    Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
-  ))
-
-  const toggleGroup = (gid) => {
-    setCollapsedGroups((prev) => {
-      const next = new Set(prev)
-      if (next.has(gid)) next.delete(gid)
-      else next.add(gid)
-      return next
+  useEffect(() => {
+    setSelectedGroup(activeDoc?.filePath ? '' : activeDoc?.group || '')
+    setHeadingSel(new Set())
+    if (activeDoc?.group) setCollapsedGroups((previous) => { const next = new Set(previous); next.delete(activeDoc.group); return next })
+  }, [activeId, Boolean(activeDoc), activeDoc?.group])
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      listRef.current?.querySelector(`[data-doc-id="${CSS.escape(activeId || '')}"]`)?.scrollIntoView({ block: 'nearest' })
     })
-  }
+    return () => cancelAnimationFrame(frame)
+  }, [activeId, Boolean(activeDoc), activeDoc?.group, searching])
+  useEffect(() => { localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsedGroups])) }, [collapsedGroups])
+  useEffect(() => { localStorage.setItem('tdocs.sidebar.width', String(width)) }, [width])
 
+  const toggleGroup = (id) => setCollapsedGroups((previous) => {
+    const next = new Set(previous)
+    next.has(id) ? next.delete(id) : next.add(id)
+    return next
+  })
+  const createIn = (id) => {
+    setQuery('')
+    setCollapsedGroups((previous) => { const next = new Set(previous); next.delete(id); return next })
+    onCreate(id)
+  }
+  const showMenu = (event, items) => {
+    event.preventDefault(); event.stopPropagation()
+    const rect = event.currentTarget.getBoundingClientRect()
+    setCtxMenu({ x: event.type === 'contextmenu' ? event.clientX : rect.left, y: event.type === 'contextmenu' ? event.clientY : rect.bottom + 3, items })
+  }
+  const renameDoc = (doc, suggestFromContent = false) => {
+    editCancelled.current = false
+    let name = doc.title || ''
+    const hasDefaultName = /^无标题文档(?:\s+\d+)?$/.test(name.trim())
+    if (suggestFromContent && (doc.autoTitle || hasDefaultName)) {
+      const body = new DOMParser().parseFromString(doc.content || '', 'text/html').body
+      const first = [...body.children].map(node => node.textContent.trim()).find(Boolean)
+      name = (first || body.textContent.trim()).replace(/^#{1,6}\s+/, '')
+    }
+    setDocEditName(name)
+    setEditingDocId(doc.id)
+  }
+  const commitDoc = (doc) => {
+    if (!editCancelled.current) onRenameDoc?.(doc, docEditName)
+    editCancelled.current = true
+    setEditingDocId(null)
+  }
+  const commitGroup = (id, cancel = false) => {
+    if (!editCancelled.current) onCommitGroupName(id, cancel ? null : editName)
+    editCancelled.current = true
+  }
   const docMenuItems = (doc) => [
     { label: '打开', icon: <Icon name="doc" size={15} />, action: () => onSelect(doc.id) },
-    { label: '重命名', icon: <Icon name="edit" size={15} />, action: () => { setDocEditName(doc.title || ''); setEditingDocId(doc.id) } },
+    ...(!doc.filePath ? [{ label: '重命名', icon: <Icon name="edit" size={15} />, action: () => renameDoc(doc) }] : []),
     { label: doc.pinned ? '取消置顶' : '置顶', icon: <Icon name="pin" size={15} />, action: () => onTogglePin?.(doc) },
+    { label: doc.isWelcome ? '打开文档文件夹' : '在 Finder 中显示', icon: <Icon name="folderOpen" size={15} />, action: () => onRevealFile?.(doc) },
+    { label: '另存为 Markdown…', icon: <Icon name="download" size={15} />, action: () => onSaveFileAs?.(doc) },
+    ...(!doc.filePath && !doc.isWelcome ? [
+      { sep: true },
+      { label: '移动到', icon: <Icon name="folder" size={15} />, submenu: [
+        ...groups.filter((group) => group.id !== doc.group).map((group) => ({ label: group.name, icon: <Icon name="folder" size={14} />, action: () => onMoveDoc(doc.id, group.id) })),
+        ...(doc.group ? [{ label: '未分组', icon: <Icon name="doc" size={14} />, action: () => onMoveDoc(doc.id, '') }] : []),
+      ] },
+    ] : []),
     { sep: true },
-    // 移动到：子菜单列出所有文件夹；移出分组：仅已在分组内时显示
-    {
-      label: '移动到',
-      icon: <Icon name="folder" size={15} />,
-      submenu: groups.map((g) => ({
-        label: g.name,
-        icon: <Icon name="folder" size={14} />,
-        action: () => onMoveDoc(doc.id, g.id),
-      })),
-    },
-    ...(doc.group
-      ? [{ label: '移出分组', icon: <Icon name="doc" size={15} />, action: () => onMoveDoc(doc.id, '') }]
-      : []),
-    { sep: true },
-    { label: '删除', icon: <Icon name="trash" size={15} />, danger: true, action: () => onDelete(doc) },
+    { label: doc.filePath ? '移出列表' : '删除', icon: <Icon name="trash" size={15} />, danger: true, action: () => onDelete(doc) },
   ]
-
-  const renderDocItem = (doc) => (
-    <div key={doc.id} className="doc-item-wrap">
-      <div
-        className={`doc-item${doc.id === activeId ? ' active' : ''}${doc.pinned ? ' pinned' : ''}`}
-        onClick={() => { if (editingDocId === doc.id) return; onSelect(doc.id) }}
-        onDoubleClick={() => {
-          if (doc.autoTitle) {
-            // 默认标题 → 从内容第一行取候选
-            let firstLine = ''
-            if (doc.content) {
-              const div = document.createElement('div')
-              div.innerHTML = doc.content
-              for (const child of div.children) {
-                const text = child.textContent.trim()
-                if (text) {
-                  firstLine = text.replace(/^#\s+/, '')  // Markdown 标题前缀
-                  break
-                }
-              }
-            }
-            setDocEditName(firstLine || '')
-          } else {
-            setDocEditName(doc.title || '')
-          }
-          setEditingDocId(doc.id)
-        }}
-        draggable
-        onDragStart={(e) => {
-          // 自定义拖拽跟手卡片，替换默认拖影
-          const ghost = buildDragGhost(doc.title || '无标题文档', 'doc')
-          try {
-            e.dataTransfer.setDragImage(ghost, 16, 16)
-          } catch { /* 一些 Chromium 版本对隐形节点抛错，兑底为默认拖影 */ }
-          e.dataTransfer.setData('text/tdocs-doc', doc.id)
-          e.dataTransfer.effectAllowed = 'copyMove'
-          setTimeout(() => ghost.remove(), 0)
-        }}
-        onDragEnd={(e) => {
-          // 未落到有效目标（如拖出窗口）→ 导出该文档
-          if (e.dataTransfer.dropEffect === 'none') {
-            onDragExport?.(doc)
-          }
-        }}
-        onContextMenu={(e) => {
-          e.preventDefault()
-          setCtxMenu({ x: e.clientX, y: e.clientY, items: docMenuItems(doc) })
-        }}
-      >
-        {editingDocId === doc.id ? (
-          <input
-            className="doc-title-input doc-rename-input"
-            autoFocus
-            value={docEditName}
-            onChange={(e) => setDocEditName(e.target.value)}
-            onClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') { onRenameDoc?.(doc, docEditName); setEditingDocId(null) }
-              if (e.key === 'Escape') setEditingDocId(null)
-            }}
-            onBlur={() => { if (editingDocId === doc.id) { onRenameDoc?.(doc, docEditName); setEditingDocId(null) } }}
-          />
-        ) : (
-          <div className="doc-item-title">{doc.pinned && <Icon name="pin" size={12} />}<span>{doc.title || '无标题文档'}</span></div>
-        )}
-        <div className="doc-item-meta">
-          <span className="doc-kind-badge document">文档</span>
-          {formatTime(doc.updatedAt)}
-        </div>
-        <div className="doc-item-actions" onClick={(e) => e.stopPropagation()}>
-          <button
-            className="icon-btn doc-more-btn"
-            data-tip="更多操作"
-            aria-label="更多操作"
-            onClick={(e) => {
-              e.stopPropagation()
-              const r = e.currentTarget.getBoundingClientRect()
-              const width = 156
-              const x = Math.max(8, Math.min(window.innerWidth - width - 8, r.right - width))
-              setCtxMenu({ x, y: r.bottom + 4, items: docMenuItems(doc) })
-            }}
-          >
-            <Icon name="dots" size={15} />
-          </button>
-        </div>
-      </div>
-      {/* 当前文档的标题树（类 Google Docs 文档大纲，再次点击文档可收起） */}
-      {doc.id === activeId && treeOpen && headings.length > 0 && (
-        <div className="doc-heading-tree">
-          {headings.map((h, i) => (
-            <div
-              key={`${i}-${h.text}`}
-              className={`doc-heading lv-${h.level}${headingSel.has(i) ? ' selected' : ''}${i === activeHeadingIdx ? ' active' : ''}`}
-              title={h.text}
-              onClick={(e) => {
-                e.stopPropagation()
-                if (e.metaKey || e.ctrlKey) {
-                  setHeadingSel((prev) => {
-                    const next = new Set(prev)
-                    if (next.has(i)) next.delete(i)
-                    else next.add(i)
-                    return next
-                  })
-                } else {
-                  onJumpHeading?.(i)
-                }
-              }}
-            >
-              {h.text}
-            </div>
-          ))}
-          {headingSel.size > 0 && (
-            <div className="doc-heading-actions">
-              <span className="doc-heading-count">已选 {headingSel.size}</span>
-              <button className="icon-btn" data-tip="标题 1" onClick={(e) => { e.stopPropagation(); onSetHeadingLevel?.([...headingSel], 1); setHeadingSel(new Set()) }}>H1</button>
-              <button className="icon-btn" data-tip="标题 2" onClick={(e) => { e.stopPropagation(); onSetHeadingLevel?.([...headingSel], 2); setHeadingSel(new Set()) }}>H2</button>
-              <button className="icon-btn" data-tip="标题 3" onClick={(e) => { e.stopPropagation(); onSetHeadingLevel?.([...headingSel], 3); setHeadingSel(new Set()) }}>H3</button>
-              <button className="icon-btn" data-tip="转正文" onClick={(e) => { e.stopPropagation(); onSetHeadingLevel?.([...headingSel], null); setHeadingSel(new Set()) }}>T</button>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  )
-
-  const groupMenuItems = (group) => [
-    {
-      label: '新建文档',
-      icon: <Icon name="doc" size={15} />,
-      action: () => {
-        setCollapsedGroups((prev) => {
-          const next = new Set(prev)
-          next.delete(group.id)
-          return next
-        })
-        onCreate(group.id)
-      },
-    },
-    {
-      label: group.pinned ? '取消置顶' : '置顶',
-      icon: <Icon name="pin" size={15} />,
-      action: () => onToggleGroupPin?.(group),
-    },
+  const folderMenu = (group) => [
+    { label: '新建文档', icon: <Icon name="plus" size={15} />, action: () => createIn(group.id) },
+    { label: '在 Finder 中打开文件夹', icon: <Icon name="folderOpen" size={15} />, action: () => onRevealGroup(group) },
+    { label: '重命名文件夹', icon: <Icon name="edit" size={15} />, action: () => onRenameGroup(group) },
+    { label: group.pinned ? '取消置顶' : '置顶', icon: <Icon name="pin" size={15} />, action: () => onToggleGroupPin?.(group) },
     { sep: true },
-    { label: '重命名文件夹', icon: <Icon name="edit" size={15} />, action: () => { setEditName(group.name); onRenameGroup(group) } },
     { label: '删除文件夹', icon: <Icon name="trash" size={15} />, danger: true, action: () => onDeleteGroup(group) },
   ]
-
-  const renderGroupSection = (group) => {
-    const groupDocs = filtered.filter((d) => d.group === group.id && !d.pinned)
-    const isCollapsed = collapsedGroups.has(group.id)
-    const isEditing = editingGroupId === group.id
-    const dragOver = dragOverGroupId === group.id
-    return (
-      <div key={group.id} className="group-section">
-        <div
-          className={`group-header${group.pinned ? ' pinned' : ''}`}
-          onClick={() => !isEditing && toggleGroup(group.id)}
-          onDoubleClick={() => { setEditName(group.name); onRenameGroup(group) }}
-          draggable={!isEditing}
-          onDragStart={(e) => {
-            const ghost = buildDragGhost(group.name, 'folder')
-            try {
-              e.dataTransfer.setDragImage(ghost, 16, 16)
-            } catch { /* 兑底为默认拖影 */ }
-            e.dataTransfer.setData('text/tdocs-group', group.id)
-            e.dataTransfer.effectAllowed = 'move'
-            setTimeout(() => ghost.remove(), 0)
-          }}
-          onDragOver={(e) => e.preventDefault()}
-          onDrop={(e) => {
-            e.preventDefault()
-            const docId = e.dataTransfer.getData('text/tdocs-doc')
-            if (docId) { onMoveDoc(docId, group.id); setDragOverGroupId(null); return }
-            const gid = e.dataTransfer.getData('text/tdocs-group')
-            if (gid && gid !== group.id) onReorderGroups?.(gid, group.id)
-          }}
-          onContextMenu={(e) => {
-            e.preventDefault()
-            setCtxMenu({
-              x: e.clientX,
-              y: e.clientY,
-              items: groupMenuItems(group),
-            })
-          }}
-        >
-          <span className={`group-caret${isCollapsed ? ' collapsed' : ''}`}>
-            <Icon name="chevronDown" size={12} />
-          </span>
-          {group.pinned && <Icon name="pin" size={11} />}
-          <Icon name="folder" size={13} />
-          {isEditing ? (
-            <input
-              className="group-name-input"
-              autoFocus
-              ref={(el) => { if (el) setTimeout(() => { el.focus() }, 0) }}
-              value={editName}
-              onChange={(e) => setEditName(e.target.value)}
-              onClick={(e) => e.stopPropagation()}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') onCommitGroupName(group.id, editName)
-                if (e.key === 'Escape') onCommitGroupName(group.id, null)
-              }}
-              onBlur={() => onCommitGroupName(group.id, editName)}
-            />
-          ) : (
-            <span className="group-name">{group.name}</span>
-          )}
-          <span className="group-count">{groupDocs.length}</span>
-        </div>
-        {!isCollapsed && (
-          <div
-            className={`group-docs${dragOver ? ' drag-over' : ''}`}
-            onDragOver={(e) => { e.preventDefault(); setDragOverGroupId(group.id) }}
-            onDragLeave={() => setDragOverGroupId(null)}
-            onDrop={(e) => {
-              e.preventDefault()
-              setDragOverGroupId(null)
-              const docId = e.dataTransfer.getData('text/tdocs-doc')
-              if (docId) onMoveDoc(docId, group.id)
-            }}
-          >
-            {groupDocs.length === 0 && <div className="group-empty">空分组</div>}
-            {groupDocs.map(renderDocItem)}
-          </div>
-        )}
-      </div>
-    )
+  const dropInto = (event, id) => {
+    event.preventDefault(); event.stopPropagation(); setDragOverGroupId(null)
+    const docId = event.dataTransfer.getData('text/tdocs-doc')
+    if (docId) {
+      onMoveDoc(docId, id)
+      setCollapsedGroups((previous) => { const next = new Set(previous); next.delete(id); return next })
+    } else {
+      const sourceId = event.dataTransfer.getData('text/tdocs-group')
+      if (sourceId && id && sourceId !== id) onReorderGroups?.(sourceId, id)
+    }
   }
-
-  const pinnedDocs = filtered.filter((d) => d.pinned)
-  const ungroupedDocs = filtered.filter((d) => !d.group && !d.pinned)
-
-  return (
-    <aside className={`sidebar${collapsed ? ' collapsed' : ''}`}>
-      <div className="sidebar-header">
-        <button className="btn btn-primary new-doc-button" onClick={() => onCreate('')}>新建文档</button>
-        <div className="sidebar-search-row">
-          <div className="search-box">
-            <span className="search-icon"><Icon name="search" size={15} /></span>
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索文档…"
-            />
-          </div>
-          <button className="icon-btn" data-tip="新建文件夹" onClick={onAddGroup}>
-            <Icon name="folder" size={16} />
-          </button>
-          <button className="icon-btn" data-tip="打开本地文件" onClick={onOpenFiles}>
-            <Icon name="folderOpen" size={16} />
-          </button>
+  const startDrag = (event, type, id, title) => {
+    event.dataTransfer.setData(type, id)
+    event.dataTransfer.effectAllowed = 'move'
+    const ghost = document.createElement('div')
+    ghost.className = 'drag-ghost'
+    ghost.textContent = title
+    document.body.appendChild(ghost)
+    event.dataTransfer.setDragImage(ghost, 12, 12)
+    setTimeout(() => ghost.remove(), 0)
+  }
+  const renderDoc = (doc) => (
+    <div key={doc.id} className="doc-item-wrap">
+      <div className={`doc-item${doc.id === activeId ? ' active' : ''}`} data-doc-id={doc.id}
+        title={`${doc.title}\n${doc.filePath || doc.libraryPath || groupName(doc.group)}\n${formatTime(doc.updatedAt)}`}
+        tabIndex={0} aria-current={doc.id === activeId ? 'page' : undefined}
+        onClick={() => { if (editingDocId !== doc.id) onSelect(doc.id) }}
+        onDoubleClick={() => { if (!doc.filePath) renameDoc(doc, true) }}
+        onKeyDown={(event) => {
+          if (event.target.tagName === 'INPUT' || event.target.tagName === 'BUTTON') return
+          if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(doc.id) }
+          if (event.key === 'F2' && !doc.filePath) { event.preventDefault(); renameDoc(doc) }
+        }}
+        draggable={!doc.filePath && !doc.isWelcome && editingDocId !== doc.id}
+        onDragStart={(event) => startDrag(event, 'text/tdocs-doc', doc.id, doc.title)}
+        onContextMenu={(event) => showMenu(event, docMenuItems(doc))}>
+        <Icon name={doc.filePath ? 'link' : 'doc'} size={15} />
+        {editingDocId === doc.id ? <input className="doc-title-input doc-rename-input" autoFocus value={docEditName}
+          onChange={(event) => setDocEditName(event.target.value)} onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') { event.preventDefault(); commitDoc(doc) }
+            if (event.key === 'Escape') { editCancelled.current = true; setEditingDocId(null) }
+          }} onBlur={() => commitDoc(doc)} /> :
+          <div className="doc-row-text"><div className="doc-item-title"><span>{doc.title || '无标题文档'}</span></div>
+            {searching && <span className="doc-result-location">{doc.filePath ? '外部文件' : groupName(doc.group)}</span>}
+          </div>}
+        {doc.pinned && <span className="doc-pin" title="置顶"><Icon name="pin" size={11} /></span>}
+        {doc.filePath && doc.markdown !== doc.savedMarkdown && <span className="doc-unsaved" title="尚未写回原文件">●</span>}
+        <button className="icon-btn doc-more-btn" aria-label={`更多操作：${doc.title}`} title="更多操作"
+          onClick={(event) => showMenu(event, docMenuItems(doc))}><Icon name="dots" size={15} /></button>
+      </div>
+      {doc.id === activeId && treeOpen && !doc.filePath && headings.length > 0 && <div className="doc-heading-tree">{headings.map((heading, i) => <div className="sidebar-heading-row" key={`${i}-${heading.text}`}><button title={heading.text}
+        className={`doc-heading lv-${heading.level}${headingSel.has(i) ? ' selected' : ''}${i === activeHeadingIdx ? ' active' : ''}`}
+        onClick={(event) => {
+          if (event.metaKey || event.ctrlKey) setHeadingSel((previous) => { const next = new Set(previous); next.has(i) ? next.delete(i) : next.add(i); return next })
+          else onJumpHeading?.(i)
+        }}>{heading.text}</button><ChapterCopyButton editor={editor} index={i} title={heading.text} onCopied={() => onJumpHeading?.(i)} /></div>)}
+        {headingSel.size > 0 && <div className="doc-heading-actions"><span>已选 {headingSel.size}</span>{[1, 2, 3, null].map((level) => <button key={level || 'text'} className="icon-btn" title={level ? `标题 ${level}` : '转正文'} onClick={() => { onSetHeadingLevel?.([...headingSel], level); setHeadingSel(new Set()) }}>{level ? `H${level}` : 'T'}</button>)}</div>}
+      </div>}
+    </div>
+  )
+  const renderFolder = (group) => {
+    const children = filtered.filter((doc) => !doc.filePath && (group.id ? doc.group === group.id : !groups.some((g) => g.id === doc.group)))
+    const isCollapsed = collapsedGroups.has(group.id)
+    const isEditing = editingGroupId === group.id && Boolean(group.id)
+    return <section key={group.id} className={`group-section${dragOverGroupId === group.id ? ' drag-over' : ''}`} data-group-id={group.id}
+      onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDragOverGroupId(group.id) }}
+      onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDragOverGroupId(null) }}
+      onDrop={(event) => dropInto(event, group.id)}>
+      <div className={`group-header${selectedGroup === group.id ? ' selected-folder' : ''}`}
+        onClick={() => { if (!isEditing) { setSelectedGroup(group.id); toggleGroup(group.id) } }}
+        draggable={Boolean(group.id) && !isEditing}
+        onDragStart={(event) => startDrag(event, 'text/tdocs-group', group.id, group.name)}
+        onContextMenu={(event) => { if (group.id) showMenu(event, folderMenu(group)) }}>
+        <button className="folder-toggle" aria-label={`${isCollapsed ? '展开' : '折叠'}${group.name}`} aria-expanded={!isCollapsed}
+          onClick={(event) => { event.stopPropagation(); setSelectedGroup(group.id); toggleGroup(group.id) }}>
+          <span className={`group-caret${isCollapsed ? ' collapsed' : ''}`}><Icon name="chevronDown" size={12} /></span>
+          <Icon name={isCollapsed ? 'folder' : 'folderOpen'} size={16} />
+        </button>
+        {isEditing ? <input className="group-name-input" autoFocus value={editName} aria-label="文件夹名称"
+          onFocus={(event) => event.target.select()} onChange={(event) => setEditName(event.target.value)}
+          onClick={(event) => event.stopPropagation()} onKeyDown={(event) => {
+            if (event.key === 'Enter') { event.preventDefault(); commitGroup(group.id) }
+            if (event.key === 'Escape') commitGroup(group.id, true)
+          }} onBlur={() => commitGroup(group.id)} /> : <span className="group-name" title={group.name}>{group.name}</span>}
+        <span className="group-count" title={`${children.length} 篇文档`}>{children.length}</span>
+        <div className="group-actions">
+          <button className="icon-btn" aria-label={`在${group.name}中新建文档`} title="在此文件夹新建文档"
+            onClick={(event) => { event.stopPropagation(); createIn(group.id) }}><Icon name="plus" size={14} /></button>
+          <button className="icon-btn" aria-label={`文件夹操作：${group.name}`} title="文件夹操作"
+            onClick={(event) => showMenu(event, group.id ? folderMenu(group) : [{ label: '在 Finder 中打开文件夹', action: () => onRevealGroup(null) }])}><Icon name="dots" size={14} /></button>
         </div>
       </div>
-
-      <div className="doc-list">
-        {filtered.length === 0 && (
-          <div className="doc-list-empty">{searching ? '没有匹配的文档' : '暂无文档'}</div>
-        )}
-        {searching ? (
-          filtered.map(renderDocItem)
-        ) : (
-          <>
-            {pinnedDocs.length > 0 && (
-              <div className="group-section pinned-section">
-                <div className="pinned-section-label"><Icon name="pin" size={12} />置顶</div>
-                {pinnedDocs.map(renderDocItem)}
-              </div>
-            )}
-            {orderedGroups.map(renderGroupSection)}
-            {ungroupedDocs.length > 0 && (
-              /* 未分组文档直接平铺，不再用“未分组”组头包裹 */
-              <div
-                className="group-section ungrouped-section"
-                onDragOver={(e) => { e.preventDefault(); setDragOverGroupId('__ungrouped') }}
-                onDragLeave={() => setDragOverGroupId(null)}
-                onDrop={(e) => {
-                  e.preventDefault()
-                  setDragOverGroupId(null)
-                  const docId = e.dataTransfer.getData('text/tdocs-doc')
-                  if (docId) onMoveDoc(docId, '')
-                }}
-              >
-                {ungroupedDocs.map(renderDocItem)}
-              </div>
-            )}
-          </>
-        )}
+      {!isCollapsed && <div className="group-docs">{children.length ? children.map(renderDoc) : <button className="group-empty" onClick={() => createIn(group.id)}>新建文档，或拖入文档</button>}</div>}
+    </section>
+  }
+  const allCollapsed = groups.every((group) => collapsedGroups.has(group.id)) && collapsedGroups.has('')
+  return <aside className={`sidebar library-sidebar${collapsed ? ' collapsed' : ''}`} style={{ '--sidebar-width': `${width}px` }} aria-label="文档导航">
+    <div className="sidebar-header">
+      <div className="sidebar-primary-actions">
+        <button className="btn btn-primary new-doc-button" title={`在${groupName(selectedGroup)}中新建`} onClick={() => createIn(groups.some((g) => g.id === selectedGroup) ? selectedGroup : '')}>新建文档</button>
+        <button className="btn open-file-button" onClick={onOpenFiles} title="打开本机文件（⌘O）"><Icon name="folderOpen" size={16} /><span>打开…</span></button>
       </div>
-
-      <div className="sidebar-footer">
-        <span>{docs.length} 篇文档 · {groups.length} 个文件夹</span>
-        <span>本地存储</span>
+      <div className="search-box"><span className="search-icon"><Icon name="search" size={15} /></span>
+        <input value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Escape') setQuery('') }} placeholder="搜索文档或文件夹…" aria-label="搜索文档或文件夹" />
+        {searching && <button className="icon-btn search-clear" aria-label="清除搜索" onClick={() => setQuery('')}><Icon name="x" size={12} /></button>}
       </div>
-
-      {ctxMenu && (
-        <ContextMenu x={ctxMenu.x} y={ctxMenu.y} items={ctxMenu.items} onClose={() => setCtxMenu(null)} />
-      )}
-    </aside>
-  )
+    </div>
+    <div className="library-toolbar"><span>{searching ? `搜索结果 · ${filtered.length}` : '我的文档'}</span>
+      <div><button className="icon-btn" title="打开文档文件夹" aria-label="打开文档文件夹" onClick={() => onRevealGroup(null)}><Icon name="folderOpen" size={15} /></button>
+        <button className="icon-btn" title="新建文件夹" aria-label="新建文件夹" onClick={() => { setQuery(''); onAddGroup() }}><Icon name="plus" size={15} /></button>
+        <button className="icon-btn" title={allCollapsed ? '展开全部' : '折叠全部'} aria-label={allCollapsed ? '展开全部' : '折叠全部'} onClick={() => setCollapsedGroups(allCollapsed ? new Set() : new Set(['', ...groups.map((group) => group.id)]))}><Icon name="chevronDown" size={15} /></button>
+      </div>
+    </div>
+    <div className="doc-list" ref={listRef}>
+      {searching ? (filtered.length ? filtered.map(renderDoc) : <div className="doc-list-empty">没有匹配的文档</div>) : <>
+        {orderedGroups.map(renderFolder)}
+        {renderFolder({ id: '', name: '未分组' })}
+        {filtered.some((doc) => doc.filePath) && <section className="external-section"><div className="pinned-section-label" title="保存在原来的磁盘位置">外部文件</div>{filtered.filter((doc) => doc.filePath).map(renderDoc)}</section>}
+      </>}
+    </div>
+    <div className="sidebar-footer"><span>{docs.length} 篇文档 · {groups.length} 个文件夹</span></div>
+    <div className="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度" aria-valuemin={240} aria-valuemax={420} aria-valuenow={width} tabIndex={0}
+      onKeyDown={(event) => { if (['ArrowLeft', 'ArrowRight'].includes(event.key)) { event.preventDefault(); setWidth((value) => Math.max(240, Math.min(420, value + (event.key === 'ArrowLeft' ? -16 : 16)))) } }}
+      onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId) }}
+      onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) setWidth(Math.max(240, Math.min(420, window.innerWidth * .45, event.clientX))) }}
+      onPointerUp={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId) }} />
+    {ctxMenu && <ContextMenu {...ctxMenu} onClose={() => setCtxMenu(null)} />}
+  </aside>
 }

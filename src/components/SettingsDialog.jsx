@@ -115,6 +115,7 @@ export default function SettingsDialog({
             {tab === 'appearance' && (
               <div className="settings-page">
                 <h2>外观</h2>
+                <p className="appearance-intro">为工作区选择一种氛围。背景留在文档周围，正文保持清晰。</p>
                 <div className="settings-field-group">
                   <label>明暗模式</label>
                   <div className="settings-seg settings-seg-wide">
@@ -131,12 +132,15 @@ export default function SettingsDialog({
                         const item = themes[key]
                         const current = theme === 'dark' ? darkKey : lightKey
                         return (
-                          <button key={key} className={`settings-theme-card${current === key ? ' active' : ''}`} onClick={() => {
+                          <button key={key} aria-label={`${item.name}主题`} aria-pressed={current === key} className={`settings-theme-card${current === key ? ' active' : ''}`} onClick={() => {
                             if (item.mode === 'dark') { setDarkKey(key); setThemePref('dark') }
                             else { setLightKey(key); setThemePref('light') }
                           }}>
-                            <span className="settings-theme-preview" style={{ background: item.colors['surface-2'], borderColor: item.accent }}><i style={{ background: item.accent }} /></span>
-                            <span>{item.name}</span>
+                            <span className="settings-theme-preview" style={{ backgroundColor: item.colors['bg-canvas'], backgroundImage: item.colors['workspace-image'], borderColor: item.colors.border }} aria-hidden="true">
+                              <i className="theme-preview-sidebar" style={{ background: item.colors['sidebar-bg'] }}><b style={{ background: item.accent }} /></i>
+                              <i className="theme-preview-paper" style={{ background: item.colors['page-bg'], color: item.colors['text-3'] }}><b /><b /><b /></i>
+                            </span>
+                            <span className="theme-card-label">{item.name}<small>{item.mode === 'dark' ? '深色' : '浅色'}</small></span>
                           </button>
                         )
                       })}

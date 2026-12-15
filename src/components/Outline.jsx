@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import ChapterCopyButton from './ChapterCopyButton.jsx'
 import { Icon } from './Icons.jsx'
 import { scrollToHeadingByIndex, setHeadingsLevel } from '../lib/headings.js'
 
@@ -172,6 +173,7 @@ export default function Outline({ headings, editor, activeIndex, onJump, onClose
             <span className={`outline-item lv-${h.level}`} title={h.text}>
               {h.text}
             </span>
+            <ChapterCopyButton editor={editor} index={i} title={h.text} onCopied={() => jump(i)} />
           </div>
         ))}
       </div>

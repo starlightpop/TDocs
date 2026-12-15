@@ -60,8 +60,9 @@ export default function ContextMenu({ x, y, items, onClose }) {
             <button
               className="menu-item"
               disabled={item.disabled}
-              onClick={() => {
-                if (item.disabled || item.submenu) return
+              onClick={(event) => {
+                if (item.disabled) return
+                if (item.submenu) { event.stopPropagation(); openSub(i); return }
                 item.action?.()
                 onClose()
               }}

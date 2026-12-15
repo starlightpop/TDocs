@@ -60,6 +60,12 @@ function TB({ icon, title, active, disabled, onClick }) {
   )
 }
 
+function FormatAction({ icon, label, active, onClick }) {
+  return <button className={`menu-item${active ? ' active' : ''}`} onMouseDown={event => event.preventDefault()} onClick={onClick}>
+    {icon && <Icon name={icon} size={16} />}<span>{label}</span>{active && <span className="menu-item-check">✓</span>}
+  </button>
+}
+
 export default function Toolbar({ editor, onAi }) {
   const [showTextColor, setShowTextColor] = useState(false)
   const [showHighlight, setShowHighlight] = useState(false)
@@ -67,6 +73,9 @@ export default function Toolbar({ editor, onAi }) {
   const [showBlockMenu, setShowBlockMenu] = useState(false)
   const [showFontSize, setShowFontSize] = useState(false)
   const [showFontFamily, setShowFontFamily] = useState(false)
+  const [showFormat, setShowFormat] = useState(false)
+  const [showParagraph, setShowParagraph] = useState(false)
+  const [showInsert, setShowInsert] = useState(false)
   const [hoverCell, setHoverCell] = useState({ r: 0, c: 0 })
   const fileRef = useRef(null)
   const [, setRevision] = useState(0)
@@ -77,6 +86,17 @@ export default function Toolbar({ editor, onAi }) {
     editor.on('transaction', refresh)
     return () => editor.off('transaction', refresh)
   }, [editor])
+
+  useEffect(() => {
+    const escape = (event) => {
+      if (event.key !== 'Escape') return
+      setShowTextColor(false); setShowHighlight(false); setShowTableGrid(false)
+      setShowBlockMenu(false); setShowFontSize(false); setShowFontFamily(false)
+      setShowFormat(false); setShowParagraph(false); setShowInsert(false)
+    }
+    window.addEventListener('keydown', escape)
+    return () => window.removeEventListener('keydown', escape)
+  }, [])
 
   if (!editor) return null
 
@@ -146,23 +166,28 @@ export default function Toolbar({ editor, onAi }) {
     setShowBlockMenu(false)
     setShowFontSize(false)
     setShowFontFamily(false)
+    setShowFormat(false)
+    setShowParagraph(false)
+    setShowInsert(false)
   }
 
   return (
-    <div className="toolbar">
-      {(showTextColor || showHighlight || showTableGrid || showBlockMenu || showFontSize || showFontFamily) && (
+    <div className="toolbar grouped-toolbar" role="toolbar" aria-label="正文格式">
+      {(showTextColor || showHighlight || showTableGrid || showBlockMenu || showFontSize || showFontFamily || showFormat || showParagraph || showInsert) && (
         <div className="overlay" onClick={closePopovers} />
       )}
 
+      <div className="toolbar-group" role="group" aria-label="编辑历史">
       <TB icon="undo" title="撤销 (⌘Z)" disabled={!editor.can().undo()} onClick={() => editor.chain().focus().undo().run()} />
       <TB icon="redo" title="重做 (⌘⇧Z)" disabled={!editor.can().redo()} onClick={() => editor.chain().focus().redo().run()} />
+      </div>
       <div className="divider" />
 
       {/* 段落样式：再次点击当前样式 → 恢复正文 */}
       <div className="menu-wrap">
         <button
           className="tb-block-btn"
-          title="段落样式（再次点击当前样式可恢复正文）"
+          title="段落样式（⌘⌥0 正文；⌘⌥1–6 标题）"
           onClick={() => { const next = !showBlockMenu; closePopovers(); setShowBlockMenu(next) }}
         >
           {BLOCK_OPTIONS.find(([v]) => v === blockValue)?.[1] || '正文'}
@@ -181,6 +206,7 @@ export default function Toolbar({ editor, onAi }) {
                 }}
               >
                 <span>{label}</span>
+                {(v === 'paragraph' || /^h[1-6]$/.test(v)) && <span className="format-shortcut">{navigator.platform.includes('Mac') ? '⌘⌥' : 'Ctrl+Alt+'}{v === 'paragraph' ? '0' : v[1]}</span>}
                 {v === blockValue && <span className="menu-item-check">✓</span>}
               </button>
             ))}
@@ -190,11 +216,16 @@ export default function Toolbar({ editor, onAi }) {
       <div className="divider" />
 
       {/* 字号 + 字体（自定义下拉，风格统一） */}
+      <div className="menu-wrap toolbar-format-wrap">
+        <button className="toolbar-category" aria-expanded={showFormat} onMouseDown={e => e.preventDefault()} onClick={() => { const next = !showFormat; closePopovers(); setShowFormat(next) }}>
+          字体<Icon name="chevronDown" size={12} />
+        </button>
+        <div className={`toolbar-font-controls${showFormat ? ' open' : ''}`}>
       <div className="menu-wrap">
         <button
           className="tb-block-btn tb-font-btn"
           title="字号"
-          onClick={() => { const next = !showFontSize; closePopovers(); setShowFontSize(next) }}
+          onClick={() => { const next = !showFontSize; closePopovers(); setShowFormat(true); setShowFontSize(next) }}
         >
           {(() => {
             const cur = Number.parseFloat(editor.getAttributes('textStyle').fontSize || '')
@@ -248,7 +279,7 @@ export default function Toolbar({ editor, onAi }) {
         <button
           className="tb-block-btn tb-font-btn tb-font-btn-wide"
           title="字体"
-          onClick={() => { const next = !showFontFamily; closePopovers(); setShowFontFamily(next) }}
+          onClick={() => { const next = !showFontFamily; closePopovers(); setShowFormat(true); setShowFontFamily(next) }}
         >
           {(() => {
             const fam = editor.getAttributes('textStyle').fontFamily || ''
@@ -277,21 +308,18 @@ export default function Toolbar({ editor, onAi }) {
         )}
       </div>
 
+          <div className="menu-separator" />
+          <FormatAction icon="strike" label="删除线" active={editor.isActive('strike')} onClick={() => { editor.chain().focus().toggleStrike().run(); closePopovers() }} />
+          <FormatAction label="上标" active={editor.isActive('superscript')} onClick={() => { editor.chain().focus().toggleMark('superscript').run(); closePopovers() }} />
+          <FormatAction label="下标" active={editor.isActive('subscript')} onClick={() => { editor.chain().focus().toggleMark('subscript').run(); closePopovers() }} />
+          <FormatAction icon="eraser" label="清除格式" onClick={() => { editor.chain().focus().clearNodes().unsetAllMarks().run(); closePopovers() }} />
+        </div>
+      </div>
+      <div className="divider" />
+      <div className="toolbar-group" role="group" aria-label="文字样式">
       <TB icon="bold" title="加粗 (⌘B)" active={editor.isActive('bold')} onClick={() => editor.chain().focus().toggleBold().run()} />
       <TB icon="italic" title="斜体 (⌘I)" active={editor.isActive('italic')} onClick={() => editor.chain().focus().toggleItalic().run()} />
       <TB icon="underline" title="下划线 (⌘U)" active={editor.isActive('underline')} onClick={() => editor.chain().focus().toggleUnderline().run()} />
-      <TB icon="strike" title="删除线" active={editor.isActive('strike')} onClick={() => editor.chain().focus().toggleStrike().run()} />
-      <button
-        className={`tb-sup-sub${editor.isActive('superscript') ? ' active' : ''}`}
-        title="上标 (⌘⇧=)"
-        onClick={() => editor.chain().focus().toggleMark('superscript').run()}
-      >X²</button>
-      <button
-        className={`tb-sup-sub${editor.isActive('subscript') ? ' active' : ''}`}
-        title="下标 (⌘=)"
-        onClick={() => editor.chain().focus().toggleMark('subscript').run()}
-      >X₂</button>
-
       {/* 文字颜色 */}
       <div className="menu-wrap">
         <button className="color-btn" data-tip="文字颜色" aria-label="文字颜色" onClick={() => { const next = !showTextColor; closePopovers(); setShowTextColor(next) }}>
@@ -334,29 +362,40 @@ export default function Toolbar({ editor, onAi }) {
           </div>
         )}
       </div>
+      </div>
       <div className="divider" />
 
-      <TB icon="link" title="插入/移除链接" active={editor.isActive('link')} onClick={setLink} />
-      <div className="divider" />
-
-      <TB icon="alignLeft" title="左对齐" active={editor.isActive({ textAlign: 'left' })} onClick={() => editor.chain().focus().setTextAlign('left').run()} />
-      <TB icon="alignCenter" title="居中对齐" active={editor.isActive({ textAlign: 'center' })} onClick={() => editor.chain().focus().setTextAlign('center').run()} />
-      <TB icon="alignRight" title="右对齐" active={editor.isActive({ textAlign: 'right' })} onClick={() => editor.chain().focus().setTextAlign('right').run()} />
-      <div className="divider" />
-
-      <TB icon="bulletList" title="无序列表" active={editor.isActive('bulletList')} onClick={() => editor.chain().focus().toggleBulletList().run()} />
-      <TB icon="orderedList" title="有序列表" active={editor.isActive('orderedList')} onClick={() => editor.chain().focus().toggleOrderedList().run()} />
-      <TB icon="taskList" title="任务列表" active={editor.isActive('taskList')} onClick={() => editor.chain().focus().toggleTaskList().run()} />
-      <TB icon="quote" title="引用块" active={editor.isActive('blockquote')} onClick={() => editor.chain().focus().toggleBlockquote().run()} />
-      <TB icon="codeBlock" title="代码块" active={editor.isActive('codeBlock')} onClick={() => editor.chain().focus().toggleCodeBlock().run()} />
-      <TB icon="hr" title="分割线" onClick={() => editor.chain().focus().setHorizontalRule().run()} />
-      <div className="divider" />
-
-      {/* 表格 */}
       <div className="menu-wrap">
-        <button className="icon-btn" data-tip="插入表格" aria-label="插入表格" onClick={() => { const next = !showTableGrid; closePopovers(); setShowTableGrid(next) }}>
-          <Icon name="table" size={17} />
+        <button className="toolbar-category" aria-expanded={showParagraph} onMouseDown={e => e.preventDefault()} onClick={() => { const next = !showParagraph; closePopovers(); setShowParagraph(next) }}>
+          段落<Icon name="chevronDown" size={12} />
         </button>
+        {showParagraph && <div className="menu toolbar-category-menu">
+          <span className="menu-section-label">对齐</span>
+          {[['alignLeft', '左对齐', 'left'], ['alignCenter', '居中对齐', 'center'], ['alignRight', '右对齐', 'right']].map(([icon, label, value]) => <FormatAction key={value} icon={icon} label={label} active={editor.isActive({ textAlign: value })} onClick={() => { editor.chain().focus().setTextAlign(value).run(); closePopovers() }} />)}
+          <div className="menu-separator" />
+          <span className="menu-section-label">列表</span>
+          {[['bulletList', '无序列表', 'toggleBulletList'], ['orderedList', '有序列表', 'toggleOrderedList'], ['taskList', '任务列表', 'toggleTaskList']].map(([icon, label, command]) => <FormatAction key={icon} icon={icon} label={label} active={editor.isActive(icon)} onClick={() => { editor.chain().focus()[command]().run(); closePopovers() }} />)}
+        </div>}
+      </div>
+      <div className="menu-wrap toolbar-insert-wrap">
+        <button className="toolbar-category" aria-expanded={showInsert} onMouseDown={e => e.preventDefault()} onClick={() => { const next = !showInsert; closePopovers(); setShowInsert(next) }}>
+          插入<Icon name="chevronDown" size={12} />
+        </button>
+        {showInsert && <div className="menu toolbar-category-menu">
+          <FormatAction icon="link" label="链接" active={editor.isActive('link')} onClick={() => { setLink(); closePopovers() }} />
+          <FormatAction icon="image" label="图片" onClick={() => { fileRef.current?.click(); closePopovers() }} />
+          <FormatAction icon="table" label="表格" onClick={() => { closePopovers(); setShowTableGrid(true) }} />
+          <div className="menu-separator" />
+          <FormatAction icon="quote" label="引用块" active={editor.isActive('blockquote')} onClick={() => { editor.chain().focus().toggleBlockquote().run(); closePopovers() }} />
+          <FormatAction icon="codeBlock" label="代码块" onClick={() => { editor.chain().focus().toggleCodeBlock().run(); closePopovers() }} />
+          <FormatAction icon="hr" label="分割线" onClick={() => { editor.chain().focus().setHorizontalRule().run(); closePopovers() }} />
+          {editor.isActive('table') && <>
+            <div className="menu-separator" />
+            <FormatAction icon="plus" label="添加行" onClick={() => { editor.chain().focus().addRowAfter().run(); closePopovers() }} />
+            <FormatAction icon="plus" label="添加列" onClick={() => { editor.chain().focus().addColumnAfter().run(); closePopovers() }} />
+            <FormatAction icon="trash" label="删除表格" onClick={() => { editor.chain().focus().deleteTable().run(); closePopovers() }} />
+          </>}
+        </div>}
         {showTableGrid && (
           <div className="table-grid-pop" onMouseLeave={() => setHoverCell({ r: 0, c: 0 })}>
             <div className="table-grid">
@@ -391,20 +430,6 @@ export default function Toolbar({ editor, onAi }) {
         style={{ display: 'none' }}
         onChange={(e) => { insertImage(e.target.files?.[0]); e.target.value = '' }}
       />
-      <TB icon="image" title="插入图片" onClick={() => fileRef.current?.click()} />
-
-      {/* 表格编辑操作 */}
-      {editor.isActive('table') && (
-        <>
-          <div className="divider" />
-          <TB icon="plus" title="添加行" onClick={() => editor.chain().focus().addRowAfter().run()} />
-          <TB icon="plus" title="添加列" onClick={() => editor.chain().focus().addColumnAfter().run()} />
-          <TB icon="trash" title="删除表格" onClick={() => editor.chain().focus().deleteTable().run()} />
-        </>
-      )}
-      <div className="divider" />
-      <TB icon="eraser" title="清除格式" onClick={() => editor.chain().focus().clearNodes().unsetAllMarks().run()} />
-      <div className="divider" />
       <button className="ai-btn" data-tip="AI 改写（调用大模型修改内容）" onMouseDown={(event) => event.preventDefault()} onClick={onAi}>
         <Icon name="sparkle" size={15} />AI
       </button>
