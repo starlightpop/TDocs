@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Icon } from './Icons.jsx'
+import { imageFileToDataUrl } from '../lib/imageCompress.js'
 
 const TEXT_COLORS = [
   '#1c1e21', '#6b7280', '#9aa2b1', '#e5484d', '#f2814a', '#e0a428',
@@ -152,11 +153,10 @@ export default function Toolbar({ editor, onAi }) {
 
   const insertImage = (file) => {
     if (!file || !file.type.startsWith('image/')) return
-    const reader = new FileReader()
-    reader.onload = () => {
-      editor.chain().focus().setImage({ src: reader.result }).run()
-    }
-    reader.readAsDataURL(file)
+    // 大图先压缩为 WebP，避免单张照片让文档和 Markdown 文件膨胀数 MB
+    imageFileToDataUrl(file)
+      .then((src) => { if (!editor.isDestroyed) editor.chain().focus().setImage({ src, alt: file.name || '' }).run() })
+      .catch((error) => console.warn('插入图片失败', error))
   }
 
   const closePopovers = () => {

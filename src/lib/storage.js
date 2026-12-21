@@ -354,12 +354,13 @@ export async function resetStorageForTest() {
 // ---------- UI 辅助 ----------
 
 export function stripHtml(html = '') {
-  if (typeof document === 'undefined') {
+  if (typeof DOMParser === 'undefined') {
     return String(html || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
   }
-  const element = document.createElement('div')
-  element.innerHTML = html
-  return element.textContent || element.innerText || ''
+  // DOMParser 生成的是惰性文档：不会加载图片或触发 onerror 等内联脚本。
+  // 直接写入 document.createElement 的 innerHTML 会在当前页面执行导入 HTML 中的事件处理器。
+  const parsed = new DOMParser().parseFromString(String(html || ''), 'text/html')
+  return parsed.body.textContent || ''
 }
 
 export function formatTime(timestamp) {

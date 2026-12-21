@@ -300,7 +300,8 @@ function registerIpc() {
       show: false,
       width: 900,
       height: 1200,
-      webPreferences: { sandbox: true, contextIsolation: true },
+      // 导出内容可能来自导入的外部 HTML：禁用脚本，只做静态排版打印
+      webPreferences: { sandbox: true, contextIsolation: true, javascript: false },
     })
     try {
       await pdfWin.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(buildHtmlDoc(title, html)))

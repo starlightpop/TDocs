@@ -6,12 +6,12 @@ const DEFAULT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000 // 7 天
 
 function strip(html = '') {
   if (!html) return ''
-  if (typeof document === 'undefined') {
+  if (typeof DOMParser === 'undefined') {
     return String(html).replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
   }
-  const el = document.createElement('div')
-  el.innerHTML = html
-  return (el.textContent || el.innerText || '').replace(/\s+/g, ' ').trim()
+  // 惰性解析，避免恢复快照中的 <img onerror> 等内联脚本在应用窗口里执行
+  const el = new DOMParser().parseFromString(String(html), 'text/html').body
+  return (el.textContent || '').replace(/\s+/g, ' ').trim()
 }
 
 export function recoveryPreview(content, max = 80) {

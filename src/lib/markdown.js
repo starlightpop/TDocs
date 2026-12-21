@@ -81,3 +81,23 @@ export function shouldPreferMarkdownPaste(text, html = '') {
 export function renderMarkdown(text) {
   return md.render(String(text || ''))
 }
+
+// 导入外部 .html 文件：去掉脚本、内嵌框架、事件属性和 javascript: 链接，只保留文档排版内容。
+// 使用 DOMParser 惰性解析，解析过程中不会执行任何脚本或加载资源。
+export function sanitizeImportedHtml(html) {
+  if (typeof DOMParser === 'undefined') return String(html || '')
+  const doc = new DOMParser().parseFromString(String(html || ''), 'text/html')
+  doc.querySelectorAll('script, iframe, frame, frameset, object, embed, applet, link, meta, base, form, noscript').forEach((el) => el.remove())
+  for (const el of doc.body.querySelectorAll('*')) {
+    for (const attr of [...el.attributes]) {
+      const name = attr.name.toLowerCase()
+      const value = attr.value.replace(/[\s\u0000-\u001f]+/g, '').toLowerCase()
+      if (name.startsWith('on') || name === 'srcdoc' || name === 'formaction'
+        || (['href', 'src', 'xlink:href', 'action', 'poster'].includes(name) && /^(javascript|vbscript):/.test(value))
+        || (name === 'src' && value.startsWith('data:') && !value.startsWith('data:image/'))) {
+        el.removeAttribute(attr.name)
+      }
+    }
+  }
+  return doc.body.innerHTML
+}

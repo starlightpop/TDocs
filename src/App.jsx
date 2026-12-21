@@ -19,7 +19,7 @@ import {
 } from './lib/storage.js'
 import { exportHtml, exportMarkdown, exportText, exportDocx, exportEpub, documentToMarkdown } from './lib/exporter.js'
 import { scrollToHeadingByIndex, setHeadingsLevel } from './lib/headings.js'
-import { renderMarkdown } from './lib/markdown.js'
+import { renderMarkdown, sanitizeImportedHtml } from './lib/markdown.js'
 import { saveVersionSnapshot } from './lib/versionHistory.js'
 import { storage as idbStorage } from './lib/idb.js'
 import { buildRecoveryItems } from './lib/recovery.js'
@@ -29,7 +29,7 @@ import { createLatestWriteQueue } from './lib/writeQueue.js'
 
 const WELCOME_HTML = `
 <h1>欢迎使用 TDocs</h1>
-<p>TDocs 0.2.1-preview 聚焦稳定的本地文档编辑，不再包含尚未完成的 Word/A4/B5 工作区。欢迎文件默认置顶，也可以删除。</p>
+<p>TDocs 是本地优先的文档编辑器：文档自动保存为“文稿/TDocs”中的 Markdown 文件，数据库、缓存和版本历史保留在应用内部。欢迎文件默认置顶，也可以删除。</p>
 <h2>文档编辑</h2>
 <ul>
   <li>连续画布、标题大纲、查找替换、自动保存与本地版本历史</li>
@@ -64,25 +64,13 @@ const WELCOME_HTML = `
 <tr><td><p>退出代码块</p></td><td><p>空选区时 ⌘ / Ctrl + C，或点击代码块外</p></td></tr>
 </tbody></table>
 <hr>
-<h2>版本更新</h2>
-<h3>0.2.1-preview（当前版本）</h3>
+<h2>长文档写作</h2>
 <ul>
-  <li>新增 / 命令面板与 ⌘P/⌘K 跨文档搜索，借鉴飞书云文档的操作习惯</li>
-  <li>文档、版本历史与图片迁入 IndexedDB，支持崩溃恢复与真实保存状态</li>
-  <li>AI 改写支持流式输出、中断、多选区批量改写与双栏差异预览</li>
-  <li>大文档体积提示与图片 WebP 自动压缩</li>
+  <li>左侧标题树与右侧大纲同步当前章节，支持一键复制整章（Markdown 与富文本）</li>
+  <li>⌘⌥1–6 设置标题，⌘⌥0 恢复正文</li>
+  <li>大文档输入合并保存，停顿片刻或切换、失焦、退出时立即写入</li>
 </ul>
-<ul>
-  <li>删除不稳定的 Word/A4/B5、分页节点、分页符和代码块拆分逻辑</li>
-  <li>统一文档工作区、设置中心、菜单层级和整体视觉</li>
-  <li>恢复中文完整右键菜单，修复代码块行号、语言选择和 macOS 窗口交互</li>
-  <li>保留并稳定 AI 改写、查找替换、版本历史、代码运行和多格式导出</li>
-</ul>
-<h3>0.1.2-preview（上一开发版本）</h3>
-<ul>
-  <li>建立 AI 选区高亮、多厂商配置、查找替换、本地版本历史和代码运行基础</li>
-  <li>曾试验分页工作区；该试验没有达到发布标准，已从 0.2.x-preview 中完整移除</li>
-</ul>
+<p>在“设置 → 关于与更新”中查看当前版本并检查更新。</p>
 <blockquote><p>文档内容与配置默认保存在本机。AI 请求和外部下载只在你主动使用对应功能时发生。</p></blockquote>
 `
 
@@ -250,12 +238,16 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [editor, setEditor] = useState(null)
   const editorRef = useRef(null)
+  // 编辑器输入合并后延迟提交；读取正文、切换、导出或退出前必须先立即提交。
+  const editorFlushRef = useRef(null)
+  const flushEdits = () => { editorFlushRef.current?.() }
   const activeIdRef = useRef(null)
   activeIdRef.current = activeId
-  // 输入已同步保存；退出时只检查结果，避免旧编辑器覆盖正在切换的文档。
+  // 输入合并后提交；退出前先提交待定输入，再检查本地副本是否写入成功。
   useEffect(() => {
     const flush = (event) => {
       if (!storageReadyRef.current) return
+      editorFlushRef.current?.()
       if (!lastSavedRef.current) {
         event.preventDefault()
         event.returnValue = ''
@@ -364,7 +356,7 @@ export default function App() {
   // 保存全部文档（防抖由调用点控制，这里只负责异步写入）。
   // 必须在“拿到 IDB 返回”之后再 setSaveState，避免假保存。
   // 必须提前声明：多个 useCallback 在闭包里引用它，提前定义可避免 TDZ。
-  const persist = useCallback((next) => {
+  const persist = useCallback((next, { fullLibrarySync = false } = {}) => {
     if (!storageReadyRef.current) return Promise.resolve(false)
     setDocs(next)
     docsRef.current = next
@@ -377,19 +369,28 @@ export default function App() {
     const groupSnapshot = groupsRef.current
     return libraryQueueRef.current(async () => {
       const result = await databaseWrite
-      const library = await synchronizeDocumentLibrary(next, groupSnapshot)
+      const library = await synchronizeDocumentLibrary(next, groupSnapshot, { full: fullLibrarySync })
       let localOk = lsOk || Boolean(result?.ok)
       if (sequence === saveSequenceRef.current) {
         // A slower file save must never replace typing from a newer snapshot.
-        setDocs(library.docs)
-        docsRef.current = library.docs
-        groupsRef.current = library.groups
-        setGroups(library.groups)
-        saveGroups(library.groups)
-        const metadataAt = nextSnapshotTimestamp()
-        const metadataLocalOk = saveDocsLocalSync(library.docs, metadataAt)
-        const metadataResult = await tryWriteDocs(library.docs, metadataAt)
-        localOk = metadataLocalOk || Boolean(metadataResult?.ok) || localOk
+        // 磁盘同步没有改变标题、路径或文件夹名时，不再重复写入整份文档集合。
+        const docsChanged = library.docs.some((doc, index) => doc !== next[index]
+          && (doc.title !== next[index]?.title || doc.libraryPath !== next[index]?.libraryPath))
+        const groupsChanged = library.groups.length !== groupSnapshot.length
+          || library.groups.some((group, index) => group.name !== groupSnapshot[index]?.name)
+        if (groupsChanged) {
+          groupsRef.current = library.groups
+          setGroups(library.groups)
+          saveGroups(library.groups)
+        }
+        if (docsChanged) {
+          setDocs(library.docs)
+          docsRef.current = library.docs
+          const metadataAt = nextSnapshotTimestamp()
+          const metadataLocalOk = saveDocsLocalSync(library.docs, metadataAt)
+          const metadataResult = await tryWriteDocs(library.docs, metadataAt)
+          localOk = metadataLocalOk || Boolean(metadataResult?.ok) || localOk
+        }
         if (sequence === saveSequenceRef.current) {
           lastSavedRef.current = localOk
           setSaveState(localOk && library.result.ok ? 'saved' : 'failed')
@@ -403,6 +404,7 @@ export default function App() {
 
   // 重试最后一次失败：用最新快照重新走一次保存
   const retryPersist = useCallback(() => {
+    editorFlushRef.current?.()
     persist(docsRef.current || docs)
   }, [persist, docs])
 
@@ -536,7 +538,7 @@ export default function App() {
       }
       if (newHtml !== html) {
         const updated = { ...activeDoc, content: newHtml, updatedAt: Date.now() }
-        persist(docs.map((d) => (d.id === activeDoc.id ? updated : d)))
+        persist(docsRef.current.map((d) => (d.id === activeDoc.id ? { ...d, content: newHtml, updatedAt: updated.updatedAt } : d)))
         editor?.commands?.setContent?.(newHtml, false)
       }
       setCompressResult({
@@ -547,7 +549,7 @@ export default function App() {
     } finally {
       setCompressingImages(false)
     }
-  }, [activeDoc, docs, editor, persist, compressingImages])
+  }, [activeDoc, editor, persist, compressingImages])
 
   const handleTitlebarDoubleClick = (event) => {
     if (event.target.closest?.('button, input, select, textarea, a, [data-no-drag]')) return
@@ -647,17 +649,18 @@ export default function App() {
   }
 
   const handleCreate = (group = '') => {
+    flushEdits()
     const baseTitle = '无标题文档'
     let title = baseTitle
     let counter = 1
-    const existingTitles = new Set(docs.map(d => d.title))
+    const existingTitles = new Set(docsRef.current.map(d => d.title))
     while (existingTitles.has(title)) {
       counter++
       title = `${baseTitle} ${counter}`
     }
     const doc = createDoc(title, '', { group })
     doc.group = group || ''
-    persist([doc, ...docs])
+    persist([doc, ...docsRef.current])
     captureViewPos()  // 新建文档前记住当前文档位置，切回可恢复
     setActiveId(doc.id)
     setTreeOpen(true)
@@ -670,13 +673,15 @@ export default function App() {
   }
 
   const handleSelect = (id) => {
-    if (id !== activeId && activeDoc) {
+    flushEdits()
+    const currentDoc = docsRef.current.find((d) => d.id === activeIdRef.current) || activeDoc
+    if (id !== activeId && currentDoc) {
       // 仅在当前快照已保存时清除恢复记录；版本历史另外保留。
       captureViewPos()
       if (lastSavedRef.current && idbStorage().isUsable) {
-        idbStorage().deleteRecovery(activeDoc.id).catch(() => {})
+        idbStorage().deleteRecovery(currentDoc.id).catch(() => {})
       }
-      if (!activeDoc.filePath) saveVersionSnapshot(activeDoc, { label: '切换前版本' }).catch(() => {})
+      if (!currentDoc.filePath) saveVersionSnapshot(currentDoc, { label: '切换前版本' }).catch(() => {})
     }
     if (id === activeId) { setTreeOpen(value => !value); return }
     setTreeOpen(true)
@@ -688,47 +693,57 @@ export default function App() {
   }
 
   const handleContentChange = useCallback(
-    (html) => {
+    (html, docId) => {
       if (!storageReadyRef.current) return
+      const targetId = docId || activeIdRef.current
       const now = Date.now()
       let changedDoc = null
       const next = docsRef.current.map((d) => {
-        if (d.id !== activeId) return d
+        if (d.id !== targetId) return d
         const updated = { ...d, content: html, updatedAt: now }
         changedDoc = updated
         return updated
       })
+      if (!changedDoc) return
       persist(next)
       // 版本快照（5 分钟节流）
-      const lastCheckpoint = versionCheckpointRef.current.get(activeId) || 0
-      if (changedDoc && now - lastCheckpoint >= 5 * 60 * 1000) {
-        versionCheckpointRef.current.set(activeId, now)
+      const lastCheckpoint = versionCheckpointRef.current.get(targetId) || 0
+      if (now - lastCheckpoint >= 5 * 60 * 1000) {
+        versionCheckpointRef.current.set(targetId, now)
         saveVersionSnapshot(changedDoc, { label: '自动版本' }).catch(() => {})
       }
       // 同步副本已成功保存时才清理旧恢复记录。
-      if (changedDoc && lastSavedRef.current && idbStorage().isUsable) {
+      if (lastSavedRef.current && idbStorage().isUsable) {
         idbStorage().deleteRecovery(changedDoc.id).catch(() => {})
       }
 
     },
-    [activeId, persist],
+    [persist],
   )
+
+  // 首个未提交输入：立即显示“保存中”，退出前会先提交再判断是否允许关闭。
+  const handleEditorDirty = useCallback(() => {
+    lastSavedRef.current = false
+    setSaveState('saving')
+  }, [])
 
   const handleTitleChange = (title) => {
     persist(docsRef.current.map((d) => (d.id === activeId ? { ...d, title, autoTitle: false, updatedAt: Date.now() } : d)))
   }
 
   const handleRestoreVersion = (version) => {
-    if (!activeDoc || !version) return
-    saveVersionSnapshot(activeDoc, { label: '恢复前版本', force: true })
+    flushEdits()
+    const current = docsRef.current.find((d) => d.id === activeIdRef.current)
+    if (!current || !version) return
+    saveVersionSnapshot(current, { label: '恢复前版本', force: true })
     const restored = {
-      ...activeDoc,
-      title: version.title || activeDoc.title,
+      ...current,
+      title: version.title || current.title,
       content: version.content || '',
       autoTitle: false,
       updatedAt: Date.now(),
     }
-    persist(docs.map((d) => (d.id === activeId ? restored : d)))
+    persist(docsRef.current.map((d) => (d.id === current.id ? restored : d)))
     editor?.commands.setContent(restored.content, true)
     setShowVersionHistory(false)
   }
@@ -740,6 +755,7 @@ export default function App() {
       confirm: async () => {
         if (deletingDocRef.current) return
         deletingDocRef.current = true
+        flushEdits()
         const current = docsRef.current.find((item) => item.id === doc.id)
         try {
           const next = docsRef.current.filter((d) => d.id !== doc.id)
@@ -772,7 +788,7 @@ export default function App() {
   }
 
   const handleTogglePin = (doc) => {
-    persist(docs.map((d) => (d.id === doc.id ? { ...d, pinned: !d.pinned, updatedAt: Date.now() } : d)))
+    persist(docsRef.current.map((d) => (d.id === doc.id ? { ...d, pinned: !d.pinned, updatedAt: Date.now() } : d)))
   }
 
   // ---------- 分组操作 ----------
@@ -830,6 +846,7 @@ export default function App() {
   }
 
   const handleRevealGroup = async (group) => {
+    flushEdits()
     if (!await persist(docsRef.current)) return
     const result = group ? await window.tdocs?.openLibraryGroup(group.id) : await window.tdocs?.openDataFolder()
     if (result && !result.ok) setFileNotice(result.error)
@@ -837,14 +854,17 @@ export default function App() {
 
   // 文件拖出窗口 → 导出为本地 HTML 文件（系统拖拽）
   const handleDragExport = async (doc) => {
+    flushEdits()
+    const latest = docsRef.current.find((d) => d.id === doc.id) || doc
     try {
-      await window.tdocs?.dragExport?.({ title: doc.title || '无标题文档', html: doc.content })
+      await window.tdocs?.dragExport?.({ title: latest.title || '无标题文档', html: latest.content })
     } catch { /* 拖出导出失败时静默 */ }
   }
 
   // Merge into the latest snapshot: dialogs and Finder events can finish after
   // the user has edited, switched or opened another document.
   const importFiles = (result) => {
+    flushEdits()
     setFileNotice('')
     setFileNoticePath('')
     const files = Array.isArray(result) ? result : result?.files || []
@@ -867,7 +887,7 @@ export default function App() {
       const title = String(f.name || '未命名').replace(/\.(md|markdown|mdown|txt|html?)$/i, '') || '未命名'
       let content = ''
       if (/\.(md|markdown|mdown)$/i.test(f.name)) content = renderMarkdown(f.content)
-      else if (/\.(html?)$/i.test(f.name)) content = f.content
+      else if (/\.(html?)$/i.test(f.name)) content = sanitizeImportedHtml(f.content)
       else content = String(f.content).split(/\r?\n/).map((l) => `<p>${esc(l)}</p>`).join('')
       const doc = { ...createDoc(title, content), group: '',
         ...(f.isMarkdown && f.filePath ? markdownFileFields(f) : { sourcePath: f.filePath || '' }),
@@ -916,6 +936,7 @@ export default function App() {
   }
 
   const handleRevealFile = async (doc = docsRef.current.find((d) => d.id === activeIdRef.current)) => {
+    flushEdits()
     setFileNotice('')
     setFileNoticePath('')
     try {
@@ -928,7 +949,8 @@ export default function App() {
   }
 
   const handleSaveFile = async (saveAs = false, selectedDoc) => {
-    const doc = selectedDoc || docsRef.current.find((d) => d.id === activeIdRef.current)
+    flushEdits()
+    const doc = (selectedDoc && docsRef.current.find((d) => d.id === selectedDoc.id)) || selectedDoc || docsRef.current.find((d) => d.id === activeIdRef.current)
     if (!doc || fileSavingRef.current) return
     if (!window.tdocs?.saveMarkdownAs) { exportMarkdown(doc.title, doc.content); return }
     if (!saveAs && !doc.filePath) { await persist(docsRef.current); return }
@@ -1003,6 +1025,7 @@ export default function App() {
         : key === 'r' && event.shiftKey ? 'reveal' : null
       if (!command) return
       event.preventDefault()
+      flushEdits()
       if (!event.repeat) fileActionsRef.current[command]?.()
     }
     window.addEventListener('keydown', onKey)
@@ -1019,6 +1042,7 @@ export default function App() {
         while (requested && !stopped) {
           requested = false
           for (const event of await window.tdocs.takeFileEvents()) {
+            editorFlushRef.current?.()
             if (event.kind === 'files') fileActionsRef.current.files(event)
             else await fileActionsRef.current[event.command]?.()
           }
@@ -1057,7 +1081,7 @@ export default function App() {
 
   useEffect(() => {
     if (!storageReady || activeDoc?.filePath || activeDoc?.isWelcome) return undefined
-    const refresh = () => persist(docsRef.current)
+    const refresh = () => { editorFlushRef.current?.(); persist(docsRef.current, { fullLibrarySync: true }) }
     window.addEventListener('focus', refresh)
     return () => window.removeEventListener('focus', refresh)
   }, [storageReady, activeId, activeDoc?.filePath, activeDoc?.isWelcome, persist])
@@ -1161,17 +1185,19 @@ export default function App() {
 
   // ---------- 导出 ----------
   const doExport = async (kind) => {
-    if (!activeDoc) return
-    const title = activeDoc.title || '无标题文档'
-    if (kind === 'html') exportHtml(title, activeDoc.content)
+    flushEdits()
+    const current = docsRef.current.find((d) => d.id === activeIdRef.current)
+    if (!current) return
+    const title = current.title || '无标题文档'
+    if (kind === 'html') exportHtml(title, current.content)
     else if (kind === 'md') await handleSaveFile(true)
-    else if (kind === 'txt') exportText(title, stripHtml(activeDoc.content))
-    else if (kind === 'docx') await exportDocx(title, activeDoc.content)
-    else if (kind === 'epub') await exportEpub(title, activeDoc.content)
+    else if (kind === 'txt') exportText(title, stripHtml(current.content))
+    else if (kind === 'docx') await exportDocx(title, current.content)
+    else if (kind === 'epub') await exportEpub(title, current.content)
     else if (kind === 'pdf') {
       if (window.tdocs?.exportPdf) {
         try {
-          const buf = await window.tdocs.exportPdf({ title, html: activeDoc.content })
+          const buf = await window.tdocs.exportPdf({ title, html: current.content })
           const blob = new Blob([buf], { type: 'application/pdf' })
           const url = URL.createObjectURL(blob)
           const a = document.createElement('a')
@@ -1466,6 +1492,8 @@ export default function App() {
                 key={activeDoc.id}
                 doc={activeDoc}
                 onChange={handleContentChange}
+                onDirty={handleEditorDirty}
+                flushHandleRef={editorFlushRef}
                 onStats={setStats}
                 onHeadings={setHeadings}
                 onReady={(ed) => { editorRef.current = ed; setEditor(ed) }}

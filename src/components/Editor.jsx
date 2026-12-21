@@ -33,7 +33,7 @@ import { nodesToMd } from '../lib/exporter.js'
 import { looksLikeMarkdown, renderMarkdown, shouldPreferMarkdownPaste } from '../lib/markdown.js'
 import { extractHeadings } from '../lib/headings.js'
 import { storage as idbStorage } from '../lib/idb.js'
-import { compressImageFile, renderImageTag, makeImageId, shouldCompress, resolveTdocsImages } from '../lib/imageCompress.js'
+import { imageFileToDataUrl } from '../lib/imageCompress.js'
 import ContextMenu from './ContextMenu.jsx'
 import BubbleBar from './BubbleBar.jsx'
 import { Icon } from './Icons.jsx'
@@ -73,6 +73,21 @@ function insertHtmlContent(view, html, pos, preserveBlocks = false) {
 function insertMarkdownText(view, text, pos) {
   const html = renderMarkdown(text)
   insertHtmlContent(view, html, pos, /<(?:h[1-6]|ul|ol|blockquote|pre|table)\b/.test(html))
+}
+
+// 插入图片文件：pos 为空时替换当前选区；异步压缩期间文档变化时按新文档长度夹取位置
+function insertImageFile(view, file, pos) {
+  const imageType = view.state.schema.nodes.image
+  if (!imageType) return
+  imageFileToDataUrl(file).then((src) => {
+    if (view.isDestroyed) return
+    const node = imageType.create({ src, alt: file.name || '' })
+    const { state } = view
+    const tr = typeof pos === 'number'
+      ? state.tr.insert(Math.max(0, Math.min(pos, state.doc.content.size)), node)
+      : state.tr.replaceSelectionWith(node)
+    view.dispatch(tr.scrollIntoView())
+  }).catch((error) => console.warn('插入图片失败', error))
 }
 
 const escapeHtmlText = (s) =>
@@ -546,7 +561,14 @@ function AiAcceptCard({ editor, diff, onResolve }) {
   )
 }
 
-export default function Editor({ doc, onChange, onStats, onReady, onHeadings, onAi, onMultiAi, onSelection, onSelectionRange, aiSelection = null, aiInline = null, onResolveInline, onOpenFind, onOpenHistory, onOpenExport, initialViewPos = null, initialScrollTop = null }) {
+// 输入合并：停顿 EDIT_IDLE_MS 或连续输入满 EDIT_MAX_WAIT_MS 后才做一次全文序列化、统计和大纲提取。
+// 大文档逐字 getHTML + 全量保存会让每次按键阻塞数十毫秒；失焦、切换、卸载和退出前都会立即提交。
+export const EDIT_IDLE_MS = 300
+export const EDIT_MAX_WAIT_MS = 1500
+// 小文档序列化成本很低，继续逐次即时提交，保持原有“输入即保存”的行为。
+export const IMMEDIATE_SAVE_LIMIT = 50000
+
+export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats, onReady, onHeadings, onAi, onMultiAi, onSelection, onSelectionRange, aiSelection = null, aiInline = null, onResolveInline, onOpenFind, onOpenHistory, onOpenExport, initialViewPos = null, initialScrollTop = null }) {
   // Tiptap normalizes imported HTML. Compare input snapshots, not serialized
   // output, so opening a document does not parse and replace it a second time.
   const appliedContentRef = useRef(null)
@@ -558,6 +580,45 @@ export default function Editor({ doc, onChange, onStats, onReady, onHeadings, on
   const canvasRef = useRef(null)
   // / 命令面板状态
   const [slashMenu, setSlashMenu] = useState(null) // {triggerPos, coords, query}
+  // 回调始终取最新 props，避免 useEditor 创建时的闭包过期
+  const callbacksRef = useRef({})
+  callbacksRef.current = { onChange, onDirty, onStats, onHeadings, docId: doc?.id }
+  const pendingRef = useRef({ dirty: false, timer: 0, maxTimer: 0, editor: null })
+  const flushPending = () => {
+    const pending = pendingRef.current
+    clearTimeout(pending.timer)
+    clearTimeout(pending.maxTimer)
+    pending.timer = 0
+    pending.maxTimer = 0
+    const ed = pending.editor
+    if (!pending.dirty || !ed || ed.isDestroyed) return
+    pending.dirty = false
+    const { onChange: emit, onStats: stats, onHeadings: headings, docId } = callbacksRef.current
+    stats?.({
+      words: ed.storage.characterCount.words(),
+      chars: ed.storage.characterCount.characters(),
+    })
+    headings?.(extractHeadings(ed))
+    // Unmount must not serialize/re-save an unchanged document.
+    const html = ed.getHTML()
+    appliedContentRef.current = html
+    emit?.(html, docId)
+  }
+  const scheduleFlush = (ed) => {
+    const pending = pendingRef.current
+    pending.editor = ed
+    if (!pending.dirty) {
+      pending.dirty = true
+      callbacksRef.current.onDirty?.()
+    }
+    if (ed.state.doc.content.size < IMMEDIATE_SAVE_LIMIT) {
+      flushPending()
+      return
+    }
+    clearTimeout(pending.timer)
+    pending.timer = setTimeout(flushPending, EDIT_IDLE_MS)
+    if (!pending.maxTimer) pending.maxTimer = setTimeout(flushPending, EDIT_MAX_WAIT_MS)
+  }
 
   const extensions = useMemo(
     () => [
@@ -633,20 +694,10 @@ export default function Editor({ doc, onChange, onStats, onReady, onHeadings, on
         const coords = { left: event.clientX, top: event.clientY }
         if (file.type.startsWith('image/')) {
           event.preventDefault()
-          insertImageWithStorage(file).then((id) => {
-            if (!id) return
-            const { from } = view.posAtCoords(coords) || {}
-            if (from != null) {
-              const html = renderImageTag(id, file.name)
-              const tmp = document.createElement('div')
-              tmp.innerHTML = html
-              const dom = tmp.firstElementChild
-              if (dom && view.state.schema.nodes.image) {
-                const src = `tdocs://img/${id}`
-                view.dispatch(view.state.tr.insert(from, view.state.schema.nodes.image.create({ src, alt: file.name })))
-              }
-            }
-          }).catch(() => {})
+          // 原实现调用了不存在的 insertImageWithStorage，拖入图片会直接报错；
+          // 现在与工具栏插入一致：大图压缩后以 data URL 写入正文，Markdown 文件中同样保留图片。
+          const { pos } = view.posAtCoords(coords) || {}
+          insertImageFile(view, file, pos)
           return true
         }
         // 拖入 Markdown 文件自动转换
@@ -672,9 +723,16 @@ export default function Editor({ doc, onChange, onStats, onReady, onHeadings, on
           reader.readAsText(file)
           return true
         }
-        // 剪贴板常同时带 text/plain 与 text/html；与右键粘贴共用同一判断链
+        // 截图等纯图片剪贴板：没有文字和 HTML 时作为图片插入
         const text = event.clipboardData?.getData('text/plain')
         const html = event.clipboardData?.getData('text/html')
+        const imageFile = [...(event.clipboardData?.files || [])].find((item) => item.type.startsWith('image/'))
+        if (imageFile && !text && !html) {
+          event.preventDefault()
+          insertImageFile(view, imageFile, null)
+          return true
+        }
+        // 剪贴板常同时带 text/plain 与 text/html；与右键粘贴共用同一判断链
         if (applyPasteData(view, { text, html })) {
           event.preventDefault()
           return true
@@ -682,21 +740,29 @@ export default function Editor({ doc, onChange, onStats, onReady, onHeadings, on
         return false
       },
     },
-    onUpdate: ({ editor: ed }) => {
-      // 统计即时更新
-      onStats?.({
-        words: ed.storage.characterCount.words(),
-        chars: ed.storage.characterCount.characters(),
-      })
-      // 大纲更新
-      onHeadings?.(extractHeadings(ed))
-      // Report edits immediately; App's write queue coalesces persistence.
-      // Unmount must not serialize/re-save an unchanged document.
-      const html = ed.getHTML()
-      appliedContentRef.current = html
-      onChange?.(html)
-    },
+    // Toolbar 和选区浮动条各自订阅事务；整个编辑区无需随每次按键重新渲染。
+    shouldRerenderOnTransaction: false,
+    onUpdate: ({ editor: ed }) => scheduleFlush(ed),
+    onBlur: () => flushPending(),
   })
+
+  // 向 App 暴露立即提交入口；卸载（切换文档）前先提交未保存的输入。
+  useEffect(() => {
+    if (!editor) return undefined
+    pendingRef.current.editor = editor
+    const flush = () => flushPending()
+    if (flushHandleRef) flushHandleRef.current = flush
+    const onHidden = () => { if (document.visibilityState === 'hidden') flush() }
+    document.addEventListener('visibilitychange', onHidden)
+    window.addEventListener('pagehide', flush)
+    return () => {
+      document.removeEventListener('visibilitychange', onHidden)
+      window.removeEventListener('pagehide', flush)
+      flush()
+      if (flushHandleRef?.current === flush) flushHandleRef.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor])
 
   useEffect(() => {
     if (!editor) return undefined

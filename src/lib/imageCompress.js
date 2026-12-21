@@ -132,6 +132,28 @@ export function shouldCompress(blob, threshold = 200 * 1024) {
   return blob.size > threshold
 }
 
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(blob)
+  })
+}
+
+// 插入正文的图片统一转为 data URL：超过阈值的位图先压缩为 WebP（最长边 1600），
+// GIF / SVG 保持原样（压缩会丢失动画或矢量信息）；压缩失败或变大时使用原图。
+export async function imageFileToDataUrl(file) {
+  if (!file || !String(file.type || '').startsWith('image/')) throw new Error('不是图片文件')
+  if (shouldCompress(file) && !/image\/(gif|svg\+xml)/i.test(file.type)) {
+    try {
+      const result = await compressImageFile(file, { mimeType: 'image/webp' })
+      if (result.blob && result.size < file.size) return await blobToDataUrl(result.blob)
+    } catch { /* 使用原图 */ }
+  }
+  return blobToDataUrl(file)
+}
+
 // 给节点 <img> 一个稳定的图片 id（hash 简化）
 export function makeImageId(seed = '') {
   const rand = Math.random().toString(36).slice(2, 8)
