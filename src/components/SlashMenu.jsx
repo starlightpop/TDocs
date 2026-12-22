@@ -58,13 +58,11 @@ function executeCommand(editor, command, helpers = {}) {
       chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
       return true
     case 'promptImage': {
-      const url = window.prompt('输入图片地址', 'https://')
-      if (url) chain.setImage({ src: url }).run()
+      helpers.onPickImage?.()
       return true
     }
     case 'promptLink': {
-      const url = window.prompt('输入链接地址', 'https://')
-      if (url && url !== 'https://') chain.extendMarkRange('link').setLink({ href: url }).run()
+      helpers.onOpenLink?.()
       return true
     }
     case 'aiQuickAction': {
@@ -95,10 +93,13 @@ export default function SlashMenu({
   coords,
   query,
   onClose,
+  onDismiss,
   onAi,
   onOpenFind,
   onOpenHistory,
   onOpenExport,
+  onOpenLink,
+  onPickImage,
 }) {
   const [activeIndex, setActiveIndex] = useState(0)
   const listRef = useRef(null)
@@ -120,17 +121,15 @@ export default function SlashMenu({
     navigatedRef.current = false
   }, [query])
 
-  // 监听键盘：↑/↓/Enter/Esc
+  // 监听键盘：↑/↓/Enter/Esc（中文输入法组合态不拦截，空 query 按 Backspace 正常删掉 / 并关闭）
   useEffect(() => {
     const onKey = (e) => {
+      if (e.isComposing || e.nativeEvent?.isComposing) return
       if (!flatCount) {
-        if (e.key === 'Escape' || e.key === 'Backspace') {
-          // 空结果时也允许 Esc 关闭
-          if (e.key === 'Escape') {
-            e.preventDefault()
-            e.stopPropagation()
-            onClose?.()
-          }
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          e.stopPropagation()
+          onDismiss?.(triggerPos)
         }
         return
       }
@@ -155,10 +154,9 @@ export default function SlashMenu({
       } else if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
-        onClose?.()
+        onDismiss?.(triggerPos)
       } else if (e.key === 'Backspace' && !query) {
-        e.preventDefault()
-        e.stopPropagation()
+        // 不拦截默认行为，让编辑器直接删掉 `/` 字符并同时收起菜单
         onClose?.()
       }
     }
@@ -201,7 +199,7 @@ export default function SlashMenu({
       const tr = editor.state.tr.delete(triggerPos, Math.min(endPos, editor.state.doc.content.size))
       editor.view.dispatch(tr)
     } catch { /* 兼容位置变动 */ }
-    const ok = executeCommand(editor, command, { onAi, onOpenFind, onOpenHistory, onOpenExport })
+    const ok = executeCommand(editor, command, { onAi, onOpenFind, onOpenHistory, onOpenExport, onOpenLink, onPickImage })
     if (ok) onClose?.()
   }
 

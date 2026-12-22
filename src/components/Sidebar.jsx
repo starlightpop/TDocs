@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import ChapterCopyButton from './ChapterCopyButton.jsx'
 import { Icon } from './Icons.jsx'
 import ContextMenu from './ContextMenu.jsx'
@@ -7,6 +7,18 @@ import { formatTime, stripHtml } from '../lib/storage.js'
 const COLLAPSED_KEY = 'tdocs.sidebar.collapsedFolders'
 function readCollapsed() {
   try { return new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]')) } catch { return new Set() }
+}
+
+// 缓存每篇文档的小写纯文本：侧栏搜索时避免每次按键都用 DOMParser 重新解析数 MB 正文
+const plainTextCache = new Map()
+function cachedPlainTextLower(doc) {
+  const raw = doc.filePath ? (doc.markdown || '') : (doc.content || '')
+  const hit = plainTextCache.get(doc.id)
+  if (hit && hit.raw === raw) return hit.lower
+  const plain = doc.filePath ? raw : stripHtml(raw)
+  const lower = plain.toLocaleLowerCase()
+  plainTextCache.set(doc.id, { raw, lower })
+  return lower
 }
 
 export default function Sidebar({
@@ -27,17 +39,35 @@ export default function Sidebar({
   const [docEditName, setDocEditName] = useState('')
   const editCancelled = useRef(false)
   const listRef = useRef(null)
+  const treeRef = useRef(null)
   const [width, setWidth] = useState(() => Math.min(420, Math.max(240, Number(localStorage.getItem('tdocs.sidebar.width')) || 288)))
   useEffect(() => { document.documentElement.style.setProperty('--library-sidebar-width', `${width}px`) }, [width])
   const activeDoc = docs.find((doc) => doc.id === activeId)
   const searching = Boolean(query.trim())
   const groupName = (id) => groups.find((group) => group.id === id)?.name || '未分组'
-  const filtered = docs.filter((doc) => {
-    if (!searching) return true
+  const filtered = useMemo(() => {
+    const liveIds = new Set(docs.map((d) => d.id))
+    for (const id of plainTextCache.keys()) if (!liveIds.has(id)) plainTextCache.delete(id)
     const q = query.trim().toLocaleLowerCase()
-    return [doc.title, groupName(doc.group), stripHtml(doc.content)].some((text) => text.toLocaleLowerCase().includes(q))
-  }).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
-  const orderedGroups = [...groups].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
+    return docs.filter((doc) => {
+      if (!q) return true
+      if ((doc.title || '').toLocaleLowerCase().includes(q)) return true
+      if (groupName(doc.group).toLocaleLowerCase().includes(q)) return true
+      return cachedPlainTextLower(doc).includes(q)
+    }).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [docs, groups, query])
+  const orderedGroups = useMemo(
+    () => [...groups].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))),
+    [groups],
+  )
+
+  // 自动将侧栏标题树滚动到当前阅读章节
+  useEffect(() => {
+    if (!treeOpen || activeHeadingIdx < 0) return
+    const activeEl = treeRef.current?.querySelector('.doc-heading.active')
+    activeEl?.scrollIntoView({ block: 'nearest' })
+  }, [activeHeadingIdx, treeOpen])
 
   useEffect(() => {
     if (editingGroupId) {
@@ -159,6 +189,7 @@ export default function Sidebar({
         {editingDocId === doc.id ? <input className="doc-title-input doc-rename-input" autoFocus value={docEditName}
           onChange={(event) => setDocEditName(event.target.value)} onClick={(event) => event.stopPropagation()}
           onKeyDown={(event) => {
+            if (event.isComposing || event.nativeEvent?.isComposing) return
             if (event.key === 'Enter') { event.preventDefault(); commitDoc(doc) }
             if (event.key === 'Escape') { editCancelled.current = true; setEditingDocId(null) }
           }} onBlur={() => commitDoc(doc)} /> :
@@ -170,7 +201,7 @@ export default function Sidebar({
         <button className="icon-btn doc-more-btn" aria-label={`更多操作：${doc.title}`} title="更多操作"
           onClick={(event) => showMenu(event, docMenuItems(doc))}><Icon name="dots" size={15} /></button>
       </div>
-      {doc.id === activeId && treeOpen && !doc.filePath && headings.length > 0 && <div className="doc-heading-tree">{headings.map((heading, i) => <div className="sidebar-heading-row" key={`${i}-${heading.text}`}><button title={heading.text}
+      {doc.id === activeId && treeOpen && !doc.filePath && headings.length > 0 && <div className="doc-heading-tree" ref={treeRef}>{headings.map((heading, i) => <div className="sidebar-heading-row" key={`${i}-${heading.text}`}><button title={heading.text}
         className={`doc-heading lv-${heading.level}${headingSel.has(i) ? ' selected' : ''}${i === activeHeadingIdx ? ' active' : ''}`}
         onClick={(event) => {
           if (event.metaKey || event.ctrlKey) setHeadingSel((previous) => { const next = new Set(previous); next.has(i) ? next.delete(i) : next.add(i); return next })
@@ -201,6 +232,7 @@ export default function Sidebar({
         {isEditing ? <input className="group-name-input" autoFocus value={editName} aria-label="文件夹名称"
           onFocus={(event) => event.target.select()} onChange={(event) => setEditName(event.target.value)}
           onClick={(event) => event.stopPropagation()} onKeyDown={(event) => {
+            if (event.isComposing || event.nativeEvent?.isComposing) return
             if (event.key === 'Enter') { event.preventDefault(); commitGroup(group.id) }
             if (event.key === 'Escape') commitGroup(group.id, true)
           }} onBlur={() => commitGroup(group.id)} /> : <span className="group-name" title={group.name}>{group.name}</span>}
@@ -230,7 +262,7 @@ export default function Sidebar({
     <div className="library-toolbar"><span>{searching ? `搜索结果 · ${filtered.length}` : '我的文档'}</span>
       <div><button className="icon-btn" title="打开文档文件夹" aria-label="打开文档文件夹" onClick={() => onRevealGroup(null)}><Icon name="folderOpen" size={15} /></button>
         <button className="icon-btn" title="新建文件夹" aria-label="新建文件夹" onClick={() => { setQuery(''); onAddGroup() }}><Icon name="plus" size={15} /></button>
-        <button className="icon-btn" title={allCollapsed ? '展开全部' : '折叠全部'} aria-label={allCollapsed ? '展开全部' : '折叠全部'} onClick={() => setCollapsedGroups(allCollapsed ? new Set() : new Set(['', ...groups.map((group) => group.id)]))}><Icon name="chevronDown" size={15} /></button>
+        <button className={`icon-btn${allCollapsed ? ' all-collapsed' : ''}`} title={allCollapsed ? '展开全部' : '折叠全部'} aria-label={allCollapsed ? '展开全部' : '折叠全部'} onClick={() => setCollapsedGroups(allCollapsed ? new Set() : new Set(['', ...groups.map((group) => group.id)]))}><Icon name="chevronDown" size={15} /></button>
       </div>
     </div>
     <div className="doc-list" ref={listRef}>

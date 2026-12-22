@@ -10,6 +10,8 @@ import SettingsDialog from './components/SettingsDialog.jsx'
 import AiPrompt from './components/AiPrompt.jsx'
 import FindReplace from './components/FindReplace.jsx'
 import VersionHistory from './components/VersionHistory.jsx'
+import QuickJump from './components/QuickJump.jsx'
+import LinkDialog from './components/LinkDialog.jsx'
 import { Icon } from './components/Icons.jsx'
 import {
   loadDocs, loadActiveId, saveActiveId, createDoc,
@@ -75,6 +77,26 @@ const WELCOME_HTML = `
 `
 
 const WELCOME_SEED_KEY = 'inkdocs.welcomeSeed.0.2.0-document-preview'
+const VIEW_POS_KEY = 'tdocs.viewPos.v1'
+const PAGE_WIDTH_KEY = 'tdocs.pref.pageWidth'
+const LINE_HEIGHT_KEY = 'tdocs.pref.lineHeight'
+const PAGE_WIDTH_MAP = { narrow: '720px', standard: '960px', wide: '1120px' }
+const LINE_HEIGHT_MAP = { compact: '1.65', standard: '1.8', relaxed: '2.05' }
+
+function loadViewPositions() {
+  try {
+    const raw = localStorage.getItem(VIEW_POS_KEY)
+    const parsed = raw ? JSON.parse(raw) : {}
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch { return {} }
+}
+
+function saveViewPositions(map) {
+  try {
+    const entries = Object.entries(map || {}).slice(-120)
+    localStorage.setItem(VIEW_POS_KEY, JSON.stringify(Object.fromEntries(entries)))
+  } catch { /* 忽略配额限制 */ }
+}
 
 function markdownFileFields(file) {
   return {
@@ -215,12 +237,26 @@ export default function App() {
   const libraryQueueRef = useRef(createLatestWriteQueue())
   const deletingDocRef = useRef(false)
   const [libraryProblems, setLibraryProblems] = useState([])
-  const [stats, setStats] = useState({ words: 0, chars: 0 })
+  const [stats, setStats] = useState({ words: 0, chars: 0, nonSpaceChars: 0, readMinutes: 0 })
   const [selectedChars, setSelectedChars] = useState(0)
   const [zoomMenuOpen, setZoomMenuOpen] = useState(false)
   const [showExportMenu, setShowExportMenu] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [settingsTab, setSettingsTab] = useState('general')
+  const [pageWidth, setPageWidth] = useState(() => {
+    const v = localStorage.getItem(PAGE_WIDTH_KEY)
+    return PAGE_WIDTH_MAP[v] ? v : 'standard'
+  })
+  const [lineHeight, setLineHeight] = useState(() => {
+    const v = localStorage.getItem(LINE_HEIGHT_KEY)
+    return LINE_HEIGHT_MAP[v] ? v : 'standard'
+  })
+  useEffect(() => { localStorage.setItem(PAGE_WIDTH_KEY, pageWidth) }, [pageWidth])
+  useEffect(() => { localStorage.setItem(LINE_HEIGHT_KEY, lineHeight) }, [lineHeight])
+  const [showQuickJump, setShowQuickJump] = useState(false)
+  const [linkDialog, setLinkDialog] = useState(null) // { initialUrl, hasExisting }
+  const [findFocusToken, setFindFocusToken] = useState(0)
+  const [findInitialQuery, setFindInitialQuery] = useState('')
   // 启动后静默检查更新：有新版本时右下角提示，点击直达设置页更新区
   const [updateHint, setUpdateHint] = useState(null)
   useEffect(() => {
@@ -238,16 +274,33 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [editor, setEditor] = useState(null)
   const editorRef = useRef(null)
-  // 编辑器输入合并后延迟提交；读取正文、切换、导出或退出前必须先立即提交。
+  // 编辑器与标题输入合并后延迟提交；读取正文、切换、导出或退出前必须先立即提交。
   const editorFlushRef = useRef(null)
-  const flushEdits = () => { editorFlushRef.current?.() }
+  const titleFlushRef = useRef(null)
+  const flushEdits = () => {
+    titleFlushRef.current?.()
+    editorFlushRef.current?.()
+  }
   const activeIdRef = useRef(null)
   activeIdRef.current = activeId
-  // 输入合并后提交；退出前先提交待定输入，再检查本地副本是否写入成功。
+  // 输入合并后提交；退出前先保存阅读位置并提交待定输入，再检查本地副本是否写入成功。
   useEffect(() => {
     const flush = (event) => {
       if (!storageReadyRef.current) return
+      titleFlushRef.current?.()
       editorFlushRef.current?.()
+      // 退出前记忆当前文档滚动与光标位置，下次启动直接回到上次位置
+      const ed = editorRef.current
+      const id = activeIdRef.current
+      if (ed && id) {
+        const pos = ed.state.selection.from ?? -1
+        const canvas = document.querySelector('.canvas')
+        const scrollTop = canvas ? canvas.scrollTop : 0
+        if (pos >= 0) {
+          viewPosByDoc.current[id] = { pos, scrollTop }
+          saveViewPositions(viewPosByDoc.current)
+        }
+      }
       if (!lastSavedRef.current) {
         event.preventDefault()
         event.returnValue = ''
@@ -264,8 +317,8 @@ export default function App() {
   const [headings, setHeadings] = useState([])
   const [treeOpen, setTreeOpen] = useState(true)
   const [activeHeadingIdx, setActiveHeadingIdx] = useState(-1)
-  // 每个文档记忆的视图位置（光标 pos + 滚动 top），切换时恢复，不丢阅读/编辑进度
-  const viewPosByDoc = useRef({})  // { [docId]: { pos, scrollTop } }
+  // 每个文档记忆的视图位置（光标 pos + 滚动 top），切换及重启均恢复，不丢阅读/编辑进度
+  const viewPosByDoc = useRef(loadViewPositions())  // { [docId]: { pos, scrollTop } }
   const [modal, setModal] = useState(null) // {type:'rename'|'delete', doc}
 
   // ---------- 分组 ----------
@@ -410,6 +463,62 @@ export default function App() {
 
   const activeDoc = useMemo(() => docs.find((d) => d.id === activeId) || null, [docs, activeId])
 
+  // 顶栏标题受控草稿：保护中文输入法与清空重输，停顿 350ms 或失焦/回车/切换前再写入磁盘
+  const [titleDraft, setTitleDraft] = useState('')
+  const titleFocusedRef = useRef(false)
+  const titleComposingRef = useRef(false)
+  const titlePendingRef = useRef(null) // { docId, value }
+  const titleTimerRef = useRef(0)
+
+  const commitTitleDraft = useCallback((forceFallback = false) => {
+    clearTimeout(titleTimerRef.current)
+    titleTimerRef.current = 0
+    const pending = titlePendingRef.current
+    if (!pending) return
+    const trimmed = pending.value.trim()
+    // 仍在输入框内且暂时清空时，不立刻强行弹回“无标题文档”，等用户输入完或失焦再兜底
+    if (!trimmed && !forceFallback) return
+    titlePendingRef.current = null
+    const nextTitle = trimmed || '无标题文档'
+    const current = docsRef.current.find((d) => d.id === pending.docId)
+    if (!current) return
+    if (current.title === nextTitle && current.autoTitle === false) {
+      if (activeIdRef.current === pending.docId) setTitleDraft(nextTitle)
+      lastSavedRef.current = true
+      setSaveState('saved')
+      return
+    }
+    if (activeIdRef.current === pending.docId) setTitleDraft(nextTitle)
+    persist(docsRef.current.map((d) => (
+      d.id === pending.docId ? { ...d, title: nextTitle, autoTitle: false, updatedAt: Date.now() } : d
+    )))
+  }, [persist])
+
+  titleFlushRef.current = () => commitTitleDraft(true)
+
+  useEffect(() => {
+    // 仅在没有未提交的本地草稿且未在编辑中时，将文档标题同步到顶栏输入框
+    if (titlePendingRef.current && titlePendingRef.current.docId === activeId) return
+    if (titleFocusedRef.current && activeDoc && titleDraft === '') return
+    setTitleDraft(activeDoc?.title || '')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId, activeDoc?.title])
+
+  useEffect(() => () => clearTimeout(titleTimerRef.current), [])
+
+  const handleTitleInputChange = (value) => {
+    setTitleDraft(value)
+    if (!activeId) return
+    titlePendingRef.current = { docId: activeId, value }
+    lastSavedRef.current = false
+    setSaveState('saving')
+    clearTimeout(titleTimerRef.current)
+    if (titleComposingRef.current) return
+    if (value.trim()) {
+      titleTimerRef.current = setTimeout(() => commitTitleDraft(false), 350)
+    }
+  }
+
   // ---------- 崩溃恢复操作 ----------
   const handleRecoveryRestore = useCallback(async (item) => {
     if (!item) return
@@ -458,6 +567,11 @@ export default function App() {
   }, [recoveryItems])
 
   // ---------- 文档体积等级 / 图片压缩 ----------
+  // 只有文档确实包含内嵌/IDB 图片且体积超标时才提示压缩图片；纯文本长篇小说不弹焦虑红黄警告
+  const hasDocImages = useMemo(() => {
+    const html = activeDoc?.content || ''
+    return html.includes('data-tdocs-img=') || html.includes('tdocs://img/')
+  }, [activeDoc?.content])
   const sizeLevel = useMemo(() => {
     if (!activeDoc) return 'ok'
     return classifyDocSize(activeDoc.content || '')
@@ -600,18 +714,84 @@ export default function App() {
     }
   }, [zoomMenuOpen, showOutline, sidebarCollapsed])
 
-  // 桌面文档的标准查找快捷键；拦截浏览器查找，定位到编辑器内文本。
+  const openFindWithSelection = useCallback(() => {
+    const ed = editorRef.current
+    let selected = ''
+    if (ed && !ed.isDestroyed) {
+      const { from, to } = ed.state.selection
+      if (from !== to && to - from <= 80) {
+        const text = ed.state.doc.textBetween(from, to, '\n').trim()
+        if (text && !text.includes('\n')) selected = text
+      }
+    }
+    setFindInitialQuery(selected)
+    setShowFindReplace(true)
+    setFindFocusToken((n) => n + 1)
+  }, [])
+
+  const openLinkDialog = useCallback(() => {
+    const ed = editorRef.current
+    if (!ed || ed.isDestroyed) return
+    const hasExisting = ed.isActive('link')
+    const initialUrl = hasExisting ? (ed.getAttributes('link').href || '') : ''
+    setLinkDialog({ initialUrl, hasExisting })
+  }, [])
+
+  // 桌面文档标准快捷键：查找、快速跳转、新建、侧边栏、设置、缩放与统一 Escape 关闭
   useEffect(() => {
     const onKeyDown = (event) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
-        event.preventDefault()
-        setShowFindReplace(true)
+      if (event.isComposing) return
+      const mod = event.metaKey || event.ctrlKey
+      const key = event.key.toLowerCase()
+      if (mod && !event.altKey && !event.shiftKey) {
+        if (key === 'f') {
+          event.preventDefault()
+          openFindWithSelection()
+          return
+        }
+        if (key === 'k' || key === 'p') {
+          event.preventDefault()
+          setShowQuickJump((v) => !v)
+          return
+        }
+        if (key === '\\') {
+          event.preventDefault()
+          setSidebarCollapsed((v) => !v)
+          return
+        }
+        if (key === ',') {
+          event.preventDefault()
+          setShowSettings((v) => !v)
+          return
+        }
+        if (key === '=' || key === '+') {
+          event.preventDefault()
+          setZoom((z) => Math.min(2, Number((z + 0.1).toFixed(2))))
+          return
+        }
+        if (key === '-') {
+          event.preventDefault()
+          setZoom((z) => Math.max(0.6, Number((z - 0.1).toFixed(2))))
+          return
+        }
+        if (key === '0') {
+          event.preventDefault()
+          setZoom(1)
+          return
+        }
       }
-      if (event.key === 'Escape') setShowFindReplace(false)
+      if (event.key === 'Escape') {
+        if (linkDialog) { setLinkDialog(null); return }
+        if (modal) { setModal(null); return }
+        if (showQuickJump) { setShowQuickJump(false); return }
+        if (showFindReplace) { setShowFindReplace(false); return }
+        if (showVersionHistory) { setShowVersionHistory(false); return }
+        if (showExportMenu || zoomMenuOpen) { closeAllMenus(); return }
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [openFindWithSelection, linkDialog, modal, showQuickJump, showFindReplace, showVersionHistory, showExportMenu, zoomMenuOpen])
 
   // ⌘/Ctrl + 滚轮调节字号
   useEffect(() => {
@@ -638,14 +818,17 @@ export default function App() {
 
   // ---------- 操作 ----------
   const captureViewPos = () => {
-    // 切走前把当前文档的光标 pos + 滚动位置存入记忆，切回时恢复
+    // 切走前把当前文档的光标 pos + 滚动位置存入记忆并持久化，切回或重启时恢复
     const ed = editorRef.current
     const id = activeIdRef.current
     if (!ed || !id) return
     const pos = ed.state.selection.from ?? -1
     const canvas = document.querySelector('.canvas')
     const scrollTop = canvas ? canvas.scrollTop : 0
-    if (pos >= 0) viewPosByDoc.current[id] = { pos, scrollTop }
+    if (pos >= 0) {
+      viewPosByDoc.current[id] = { pos, scrollTop }
+      saveViewPositions(viewPosByDoc.current)
+    }
   }
 
   const handleCreate = (group = '') => {
@@ -726,10 +909,6 @@ export default function App() {
     lastSavedRef.current = false
     setSaveState('saving')
   }, [])
-
-  const handleTitleChange = (title) => {
-    persist(docsRef.current.map((d) => (d.id === activeId ? { ...d, title, autoTitle: false, updatedAt: Date.now() } : d)))
-  }
 
   const handleRestoreVersion = (version) => {
     flushEdits()
@@ -1013,7 +1192,7 @@ export default function App() {
     setFileNotice('已读取磁盘原文。使用源码或预览查看，⌘S 保存回该文件。')
   }
 
-  fileActionsRef.current = { open: handleOpenFiles, save: () => handleSaveFile(), saveAs: () => handleSaveFile(true),
+  fileActionsRef.current = { newDoc: () => handleCreate(), open: handleOpenFiles, save: () => handleSaveFile(), saveAs: () => handleSaveFile(true),
     reveal: () => handleRevealFile(), dataFolder: () => handleRevealFile(null), files: importFiles }
   useEffect(() => {
     // Native menu accelerators normally consume these first. Handle any key
@@ -1021,8 +1200,10 @@ export default function App() {
     const onKey = (event) => {
       if (!storageReadyRef.current || !(event.metaKey || event.ctrlKey) || event.altKey || event.isComposing) return
       const key = event.key.toLowerCase()
-      const command = key === 'o' ? 'open' : key === 's' ? (event.shiftKey ? 'saveAs' : 'save')
-        : key === 'r' && event.shiftKey ? 'reveal' : null
+      const command = key === 'n' && !event.shiftKey ? 'newDoc'
+        : key === 'o' ? 'open'
+          : key === 's' ? (event.shiftKey ? 'saveAs' : 'save')
+            : key === 'r' && event.shiftKey ? 'reveal' : null
       if (!command) return
       event.preventDefault()
       flushEdits()
@@ -1288,13 +1469,22 @@ export default function App() {
       }
       setActiveHeadingIdx(low - 1)
     }
+    let scrollSaveTimer = 0
     const onScroll = () => {
       if (!frame) frame = requestAnimationFrame(updateScrolledHeading)
+      clearTimeout(scrollSaveTimer)
+      scrollSaveTimer = setTimeout(() => {
+        const id = activeIdRef.current
+        const ed = editorRef.current
+        if (!id || !ed || ed.isDestroyed) return
+        viewPosByDoc.current[id] = { pos: ed.state.selection.from ?? 0, scrollTop: canvas.scrollTop }
+        saveViewPositions(viewPosByDoc.current)
+      }, 800)
     }
     canvas.addEventListener('scroll', onScroll, { passive: true })
     // Initial highlighting comes from the cursor effect above. Measuring every
     // heading here would force a full layout before the editor's first paint.
-    return () => { canvas.removeEventListener('scroll', onScroll); cancelAnimationFrame(frame) }
+    return () => { canvas.removeEventListener('scroll', onScroll); cancelAnimationFrame(frame); clearTimeout(scrollSaveTimer) }
   }, [activeDoc?.id, headings.length, editor])
 
   if (!storageReady) {
@@ -1319,7 +1509,7 @@ export default function App() {
       {/* 顶部栏 */}
       <header className="topbar" onDoubleClick={handleTitlebarDoubleClick}>
         <div className="topbar-navigation">
-        <button className="icon-btn" aria-label="切换侧边栏" data-tip="切换侧边栏" onClick={() => setSidebarCollapsed(!sidebarCollapsed)}>
+        <button className="icon-btn tip-bottom" aria-label="切换侧边栏" data-tip="切换侧边栏 (⌘\)" onClick={() => setSidebarCollapsed(!sidebarCollapsed)}>
           <Icon name="sidebar" />
         </button>
         <div className="brand">
@@ -1333,12 +1523,38 @@ export default function App() {
         <input
           aria-label="文档名称"
           className="doc-title-input"
-          value={activeDoc?.title || ''}
+          value={titleDraft}
           placeholder="无标题文档"
           disabled={!activeDoc}
           readOnly={Boolean(activeDoc?.filePath)}
           title={activeDoc?.filePath || undefined}
-          onChange={(e) => handleTitleChange(e.target.value)}
+          onFocus={() => { titleFocusedRef.current = true }}
+          onCompositionStart={() => { titleComposingRef.current = true }}
+          onCompositionEnd={(e) => {
+            titleComposingRef.current = false
+            handleTitleInputChange(e.target.value)
+          }}
+          onChange={(e) => handleTitleInputChange(e.target.value)}
+          onBlur={() => {
+            titleFocusedRef.current = false
+            commitTitleDraft(true)
+          }}
+          onKeyDown={(e) => {
+            if (e.isComposing || e.nativeEvent?.isComposing) return
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              commitTitleDraft(true)
+              editorRef.current?.commands?.focus?.()
+            } else if (e.key === 'Escape') {
+              e.preventDefault()
+              clearTimeout(titleTimerRef.current)
+              titlePendingRef.current = null
+              setTitleDraft(activeDoc?.title || '')
+              lastSavedRef.current = true
+              setSaveState('saved')
+              e.currentTarget.blur()
+            }
+          }}
         />
           <span className={`save-status save-status-${saveState}${saveState === 'saving' ? ' saving' : ''}`}>
             <span className="dot" />
@@ -1346,7 +1562,7 @@ export default function App() {
           </span>
           {saveState === 'failed' && (
             <button
-              className="icon-btn save-retry-btn"
+              className="icon-btn tip-bottom save-retry-btn"
               onClick={retryPersist}
               title="重试保存文档"
               aria-label="重试保存"
@@ -1357,7 +1573,7 @@ export default function App() {
         </div>
         </div>
         {activeDoc && !activeDoc.filePath && !activeDoc.isWelcome && (
-          <button className="btn doc-location-btn" aria-label="存储位置" data-tip="在 Finder 中显示" onClick={() => handleRevealFile()}
+          <button className="btn doc-location-btn tip-bottom" aria-label="存储位置" data-tip="在 Finder 中显示 (⇧⌘R)" onClick={() => handleRevealFile()}
             title={activeDoc.libraryPath || '在 Finder 中选中当前文档'}>
             <Icon name="folderOpen" size={15} /><span>存储位置</span>
           </button>
@@ -1366,24 +1582,27 @@ export default function App() {
         <div className="topbar-divider" aria-hidden="true" />
         <div className="topbar-right">
           <button
-            className={`icon-btn${showFindReplace ? ' active' : ''}`}
+            className={`icon-btn tip-bottom${showFindReplace ? ' active' : ''}`}
             aria-label="查找和替换"
-            data-tip="查找和替换（⌘/Ctrl+F）"
-            onClick={() => setShowFindReplace((value) => !value)}
+            data-tip="查找和替换 (⌘F)"
+            onClick={() => {
+              if (showFindReplace) setShowFindReplace(false)
+              else openFindWithSelection()
+            }}
           >
             <Icon name="search" />
           </button>
           {!activeDoc?.filePath && <button
-            className={`icon-btn${showVersionHistory ? ' active' : ''}`}
+            className={`icon-btn tip-bottom${showVersionHistory ? ' active' : ''}`}
             aria-label="版本历史"
             data-tip="版本历史"
             onClick={() => { setShowOutline(false); setShowVersionHistory((value) => !value) }}
           >
-            <Icon name="undo" />
+            <Icon name="history" />
           </button>}
 
           {/* 设置统一使用中央分类窗口。 */}
-          <button className={`icon-btn${showSettings ? ' active' : ''}`} aria-label="设置" data-tip="设置" onClick={(e) => { e.stopPropagation(); closeAllMenus(); setShowSettings(true) }}>
+          <button className={`icon-btn tip-bottom tip-right${showSettings ? ' active' : ''}`} aria-label="设置" data-tip="设置 (⌘,)" onClick={(e) => { e.stopPropagation(); closeAllMenus(); setShowSettings(true) }}>
             <Icon name="settings" />
           </button>
 
@@ -1473,7 +1692,11 @@ export default function App() {
           className="main"
           data-workspace="document"
           ref={mainRef}
-          style={{ '--doc-zoom': zoom }}
+          style={{
+            '--doc-zoom': zoom,
+            '--editor-max-width': PAGE_WIDTH_MAP[pageWidth] || '960px',
+            '--editor-line-height': LINE_HEIGHT_MAP[lineHeight] || '1.8',
+          }}
         >
           {activeDoc ? (
             <div className="main-col">
@@ -1483,9 +1706,15 @@ export default function App() {
                   onReveal={() => handleRevealFile()} onReload={handleReloadFile} saving={fileSaving}
                   showFind={showFindReplace} onCloseFind={() => setShowFindReplace(false)} />
               ) : (<>
-              <Toolbar editor={editor} onAi={openAi} />
+              <Toolbar editor={editor} onAi={openAi} onOpenLink={openLinkDialog} />
               {showFindReplace && (
-                <FindReplace editor={editor} onClose={() => setShowFindReplace(false)} />
+                <FindReplace
+                  editor={editor}
+                  docId={activeDoc.id}
+                  initialQuery={findInitialQuery}
+                  focusToken={findFocusToken}
+                  onClose={() => setShowFindReplace(false)}
+                />
               )}
               {/* key 保证切换文档时编辑器重新初始化 */}
               <Editor
@@ -1506,23 +1735,21 @@ export default function App() {
                 aiSelection={aiPrompt?.selection || null}
                 aiInline={aiInline}
                 onResolveInline={() => setAiInline(null)}
-                onOpenFind={() => setShowFindReplace(true)}
+                onOpenFind={openFindWithSelection}
                 onOpenHistory={() => setShowVersionHistory(true)}
                 onOpenExport={() => setShowExportMenu(true)}
+                onOpenLink={openLinkDialog}
               />
               <div className="statusbar">
-                <span>{stats.words} 词</span>
-                <span>{stats.chars} 字符</span>
-                {selectedChars > 0 && <span className="statusbar-selected">已选 {selectedChars} 字符</span>}
-                {sizeLevel === 'warn' && (
-                  <span className="statusbar-chip statusbar-chip-warn" title="当前文档超过 200KB，考虑压缩图片或拆分">
-                    文档偏大 · {sizeLabel}
-                  </span>
-                )}
-                {sizeLevel === 'danger' && (
+                <span title={`正文字数 ${stats.words.toLocaleString()} · 不含空白 ${(stats.nonSpaceChars ?? stats.chars).toLocaleString()} 字符 · 总计 ${stats.chars.toLocaleString()} 字符${stats.readMinutes ? ` · 预计阅读 ${stats.readMinutes} 分钟` : ''}`}>
+                  {stats.words.toLocaleString()} 字
+                </span>
+                {stats.readMinutes > 0 && <span className="statusbar-subtle">约 {stats.readMinutes} 分钟</span>}
+                {selectedChars > 0 && <span className="statusbar-selected">已选 {selectedChars.toLocaleString()} 字符</span>}
+                {hasDocImages && sizeLevel === 'danger' && (
                   <>
-                    <span className="statusbar-chip statusbar-chip-danger" title="文档超过 500KB，建议拆分或导出为独立文件">
-                      文档超过 500KB · {sizeLabel}
+                    <span className="statusbar-chip statusbar-chip-warn" title="文档内嵌图片体积较大，可一键压缩为 WebP">
+                      图片偏大 · {sizeLabel}
                     </span>
                     <button
                       className="statusbar-chip statusbar-chip-action"
@@ -1644,6 +1871,47 @@ export default function App() {
           darkKey={darkKey}
           setLightKey={setLightKey}
           setDarkKey={setDarkKey}
+          pageWidth={pageWidth}
+          setPageWidth={setPageWidth}
+          lineHeight={lineHeight}
+          setLineHeight={setLineHeight}
+          onOpenDataFolder={() => handleRevealFile(null)}
+        />
+      )}
+
+      {showQuickJump && (
+        <QuickJump
+          docs={docs}
+          groups={groups}
+          activeId={activeId}
+          headings={headings}
+          onSelectDoc={(id) => { if (id !== activeId) handleSelect(id) }}
+          onJumpHeading={(index) => jumpToHeading(index)}
+          onCreateDoc={() => handleCreate()}
+          onClose={() => setShowQuickJump(false)}
+        />
+      )}
+
+      {linkDialog && (
+        <LinkDialog
+          initialUrl={linkDialog.initialUrl}
+          hasExisting={linkDialog.hasExisting}
+          onSubmit={(href) => {
+            const ed = editorRef.current
+            if (!ed || ed.isDestroyed) return
+            const chain = ed.chain().focus()
+            if (ed.state.selection.empty && !ed.isActive('link')) {
+              chain.insertContent(`<a href="${href.replace(/"/g, '&quot;')}">${href.replace(/</g, '&lt;')}</a>`).run()
+            } else {
+              chain.extendMarkRange('link').setLink({ href }).run()
+            }
+          }}
+          onRemove={() => {
+            const ed = editorRef.current
+            if (!ed || ed.isDestroyed) return
+            ed.chain().focus().extendMarkRange('link').unsetLink().run()
+          }}
+          onClose={() => setLinkDialog(null)}
         />
       )}
 

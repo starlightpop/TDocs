@@ -26,9 +26,13 @@ export function scrollToHeadingByIndex(editor, index) {
     const canvasRect = canvas.getBoundingClientRect()
     const elementRect = el.getBoundingClientRect()
     const targetTop = Math.max(0, canvas.scrollTop + elementRect.top - canvasRect.top - 20)
-    canvas.scrollTo({ top: targetTop, behavior: 'smooth' })
+    const distance = Math.abs(targetTop - canvas.scrollTop)
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    // 远距离跨章跳转（>1.5 屏）直接瞬移定位，避免长文档平滑滚动拖慢渲染和高亮漂移
+    if (reduced || distance > canvas.clientHeight * 1.5) canvas.scrollTo({ top: targetTop, behavior: 'auto' })
+    else canvas.scrollTo({ top: targetTop, behavior: 'smooth' })
   } else {
-    el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    el.scrollIntoView({ behavior: 'auto', block: 'start' })
   }
 
 }
@@ -40,10 +44,10 @@ export function scrollToHeadingByIndex(editor, index) {
 export function setHeadingsLevel(editor, indexes, level) {
   if (!editor || !indexes?.length) return
   const { state, view } = editor
-  // 收集文档中所有标题节点的位置（与 DOM 顺序一致）
+  // 与 extractHeadings 保持同一份非空标题索引，避免空标题导致批量改级别错位
   const targets = []
   state.doc.descendants((node, pos) => {
-    if (node.type.name === 'heading') targets.push({ pos, node })
+    if (node.type.name === 'heading' && node.textContent.trim()) targets.push({ pos, node })
   })
   let tr = state.tr
   for (const i of indexes) {

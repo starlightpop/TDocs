@@ -32,7 +32,7 @@ import { DOMParser as PMDOMParser, DOMSerializer as PMDOMSerializer, Slice } fro
 import { nodesToMd } from '../lib/exporter.js'
 import { looksLikeMarkdown, renderMarkdown, shouldPreferMarkdownPaste } from '../lib/markdown.js'
 import { extractHeadings } from '../lib/headings.js'
-import { storage as idbStorage } from '../lib/idb.js'
+import { computeTextStats } from '../lib/textStats.js'
 import { imageFileToDataUrl } from '../lib/imageCompress.js'
 import ContextMenu from './ContextMenu.jsx'
 import BubbleBar from './BubbleBar.jsx'
@@ -264,6 +264,44 @@ const MarkdownTyping = Extension.create({
       markInputRule({ find: /(?:^|\s)((?:~~)((?:[^~\n]+))(?:~~))$/, type: marks.strike }),
       markInputRule({ find: /(?:^|\s)((?:`)((?:[^`\n]+))(?:`))$/, type: marks.code }),
     ].filter((rule) => Boolean(rule))
+  },
+})
+
+// 列表缩进与正文段落 Tab：列表项中 Tab/Shift-Tab 升降级，普通段落插入中文段首空格而不跳出编辑器
+const ParagraphTabExt = Extension.create({
+  name: 'paragraphTab',
+  addKeyboardShortcuts() {
+    return {
+      Tab: () => {
+        const { state } = this.editor
+        const parentName = state.selection.$from.parent.type.name
+        if (parentName === 'codeBlock' || this.editor.isActive('table')) return false
+        if (this.editor.isActive('taskItem')) {
+          this.editor.commands.sinkListItem('taskItem')
+          return true
+        }
+        if (this.editor.isActive('listItem')) {
+          this.editor.commands.sinkListItem('listItem')
+          return true
+        }
+        this.editor.commands.insertContent('　　')
+        return true
+      },
+      'Shift-Tab': () => {
+        const { state } = this.editor
+        const parentName = state.selection.$from.parent.type.name
+        if (parentName === 'codeBlock' || this.editor.isActive('table')) return false
+        if (this.editor.isActive('taskItem')) {
+          this.editor.commands.liftListItem('taskItem')
+          return true
+        }
+        if (this.editor.isActive('listItem')) {
+          this.editor.commands.liftListItem('listItem')
+          return true
+        }
+        return false
+      },
+    }
   },
 })
 
@@ -568,18 +606,26 @@ export const EDIT_MAX_WAIT_MS = 1500
 // 小文档序列化成本很低，继续逐次即时提交，保持原有“输入即保存”的行为。
 export const IMMEDIATE_SAVE_LIMIT = 50000
 
-export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats, onReady, onHeadings, onAi, onMultiAi, onSelection, onSelectionRange, aiSelection = null, aiInline = null, onResolveInline, onOpenFind, onOpenHistory, onOpenExport, initialViewPos = null, initialScrollTop = null }) {
+export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats, onReady, onHeadings, onAi, onMultiAi, onSelection, onSelectionRange, aiSelection = null, aiInline = null, onResolveInline, onOpenFind, onOpenHistory, onOpenExport, onOpenLink, initialViewPos = null, initialScrollTop = null }) {
   // Tiptap normalizes imported HTML. Compare input snapshots, not serialized
   // output, so opening a document does not parse and replace it a second time.
   const appliedContentRef = useRef(null)
   const [ctxMenu, setCtxMenu] = useState(null)
   const [terminalRun, setTerminalRun] = useState(null)
   const wrapRef = useRef(null)
+  const imageInputRef = useRef(null)
   // 选中文字浮动条位置
   const [bubblePos, setBubblePos] = useState(null)
   const canvasRef = useRef(null)
+  const scrollBubbleRafRef = useRef(0)
   // / 命令面板状态
   const [slashMenu, setSlashMenu] = useState(null) // {triggerPos, coords, query}
+  const dismissedSlashPosRef = useRef(null)
+  const emitStats = (ed) => {
+    if (!ed || ed.isDestroyed) return
+    const text = ed.state.doc.textBetween(0, ed.state.doc.content.size, '\n')
+    callbacksRef.current.onStats?.(computeTextStats(text))
+  }
   // 回调始终取最新 props，避免 useEditor 创建时的闭包过期
   const callbacksRef = useRef({})
   callbacksRef.current = { onChange, onDirty, onStats, onHeadings, docId: doc?.id }
@@ -593,11 +639,8 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
     const ed = pending.editor
     if (!pending.dirty || !ed || ed.isDestroyed) return
     pending.dirty = false
-    const { onChange: emit, onStats: stats, onHeadings: headings, docId } = callbacksRef.current
-    stats?.({
-      words: ed.storage.characterCount.words(),
-      chars: ed.storage.characterCount.characters(),
-    })
+    const { onChange: emit, onHeadings: headings, docId } = callbacksRef.current
+    emitStats(ed)
     headings?.(extractHeadings(ed))
     // Unmount must not serialize/re-save an unchanged document.
     const html = ed.getHTML()
@@ -652,6 +695,7 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
       AiNewMark,
       AiSelPlugin,
       SearchHighlightExtension,
+      ParagraphTabExt,
     ],
     [],
   )
@@ -664,6 +708,20 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
     content: '',
     editorProps: {
       attributes: { class: 'editor-content' },
+      handleClick: (_view, _pos, event) => {
+        // ⌘/Ctrl + 点击正文中的链接，直接在系统浏览器中打开
+        if (!(event.metaKey || event.ctrlKey)) return false
+        const anchor = event.target?.closest?.('a[href]')
+        if (!anchor) return false
+        const href = anchor.getAttribute('href') || ''
+        if (/^https?:\/\//i.test(href)) {
+          event.preventDefault()
+          if (window.tdocs?.openExternal) window.tdocs.openExternal(href)
+          else window.open(href, '_blank', 'noopener')
+          return true
+        }
+        return false
+      },
       handleKeyDown: (view, event) => {
         // Option changes event.key on macOS; physical digit codes stay stable.
         const match = /^Digit([0-6])$/.exec(event.code)
@@ -791,10 +849,7 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
   // 初始化统计 + 向父级暴露 editor 实例
   useEffect(() => {
     if (editor) {
-      onStats?.({
-        words: editor.storage.characterCount.words(),
-        chars: editor.storage.characterCount.characters(),
-      })
+      emitStats(editor)
       onHeadings?.(extractHeadings(editor))
       onReady?.(editor)
     }
@@ -812,29 +867,31 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
     editor.chain().setContent(html, false).setMeta('addToHistory', false).run()
     appliedContentRef.current = html
     // 回填不触发 onUpdate，手动补一次统计与大纲
-    onStats?.({
-      words: editor.storage.characterCount.words(),
-      chars: editor.storage.characterCount.characters(),
-    })
+    emitStats(editor)
     onHeadings?.(extractHeadings(editor))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor, doc?.id, doc?.content])
 
-  // 切文档回到本编辑器时，恢复上次的光标位置与滚动位置（不丢阅读/编辑进度）
+  // 切文档回到本编辑器（或重启恢复）时，恢复上次的光标位置与滚动位置（不丢阅读/编辑进度）
   const restoredViewRef = useRef(false)
   useEffect(() => {
-    if (!editor || !initialViewPos && initialScrollTop == null) return undefined
+    if (!editor || (initialViewPos == null && initialScrollTop == null)) return undefined
     if (restoredViewRef.current) return undefined
-    // 双帧确保 ProseMirror 内容已渲染（回填后的 pos 才可靠）
+    // 双帧确保 ProseMirror 内容已渲染（回填后的 pos 与 scrollHeight 才可靠）
     const raf = requestAnimationFrame(() => {
       requestAnimationFrame(() => {
+        if (editor.isDestroyed) return
         restoredViewRef.current = true
-        const canvas = canvasRef.current
-        if (canvas && initialScrollTop != null) canvas.scrollTop = initialScrollTop
+        // 先设置光标位置，再恢复精确滚动位置，避免 focus() 把已读滚动位置顶回光标处
         if (initialViewPos != null) {
           try {
-            editor.chain().focus().setTextSelection(initialViewPos).run()
-          } catch { /* pos 越界等场景静默忽略，保持默认视图 */ }
+            const safePos = Math.max(0, Math.min(initialViewPos, editor.state.doc.content.size))
+            editor.commands.setTextSelection(safePos)
+          } catch { /* pos 越界等场景静默忽略 */ }
+        }
+        const canvas = canvasRef.current
+        if (canvas && initialScrollTop != null && initialScrollTop > 0) {
+          canvas.scrollTop = initialScrollTop
         }
       })
     })
@@ -913,6 +970,10 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
             })
             if (valid) {
               try {
+                if (dismissedSlashPosRef.current === triggerPos) {
+                  setSlashMenu(null)
+                  return
+                }
                 const coords = editor.view.coordsAtPos(from)
                 setSlashMenu({ triggerPos, query: after, coords: { top: coords.top, bottom: coords.bottom, left: coords.left } })
                 return
@@ -921,6 +982,7 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
           }
         }
       }
+      dismissedSlashPosRef.current = null
       setSlashMenu(null)
     }
     editor.on('transaction', onTransaction)
@@ -981,8 +1043,16 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
       { label: '全选', shortcut: '⌘A', icon: <Icon name="doc" size={15} />, action: selectAll },
     ]
     if (inCode) return base
+    const linkHref = editor.isActive('link') ? editor.getAttributes('link').href : ''
+    const linkItems = linkHref ? [
+      { sep: true },
+      ...(/^https?:\/\//i.test(linkHref) ? [{ label: '打开链接', icon: <Icon name="link" size={15} />, action: () => { if (window.tdocs?.openExternal) window.tdocs.openExternal(linkHref); else window.open(linkHref, '_blank', 'noopener') } }] : []),
+      { label: '编辑链接', icon: <Icon name="edit" size={15} />, action: () => onOpenLink?.() },
+      { label: '移除链接', icon: <Icon name="x" size={15} />, action: () => chain().extendMarkRange('link').unsetLink().run() },
+    ] : []
     return [
       ...base,
+      ...linkItems,
       { sep: true },
       { label: '加粗', icon: <Icon name="bold" size={15} />, action: () => chain().toggleBold().run() },
       { label: '斜体', icon: <Icon name="italic" size={15} />, action: () => chain().toggleItalic().run() },
@@ -993,23 +1063,51 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
     ]
   }
 
-  // 选区浮动条定位（视口坐标，滚动时重新计算）
+  // 选区浮动条定位（视口坐标，选区滚出画布时自动隐藏）
+  const positionBubble = () => {
+    if (!editor || editor.isDestroyed) return
+    const { from, to, $from, $to } = editor.state.selection
+    const inCode = $from.parent.type.name === 'codeBlock' || $to.parent.type.name === 'codeBlock'
+    if (from === to || inCode) { setBubblePos(null); return }
+    const sel = window.getSelection()
+    if (!sel?.rangeCount) { setBubblePos(null); return }
+    const rect = sel.getRangeAt(0).getBoundingClientRect()
+    if (rect.width < 1 && rect.height < 1) { setBubblePos(null); return }
+    const canvasRect = canvasRef.current?.getBoundingClientRect()
+    if (canvasRect && (rect.bottom < canvasRect.top + 4 || rect.top > canvasRect.bottom - 4)) {
+      setBubblePos(null)
+      return
+    }
+    setBubblePos({
+      top: rect.top,
+      bottom: rect.bottom,
+      left: rect.left + rect.width / 2,
+      canvasTop: canvasRect?.top ?? 108,
+      canvasBottom: canvasRect?.bottom ?? (window.innerHeight - 34),
+    })
+  }
+
   const updateBubble = () => {
-    if (!editor) return
+    if (!editor || editor.isDestroyed) return
     const { from, to } = editor.state.selection
     const len = from !== to ? editor.state.doc.textBetween(from, to).length : 0
     onSelection?.(len)
     onSelectionRange?.(from !== to ? { from, to } : null)
     editor.view.dom.dispatchEvent(new CustomEvent('tdocs:code-selection'))
-    const { $from, $to } = editor.state.selection
-    const inCode = $from.parent.type.name === 'codeBlock' || $to.parent.type.name === 'codeBlock'
-    if (from === to || inCode) { setBubblePos(null); return }
-    const sel = window.getSelection()
-    if (!sel?.rangeCount) return
-    const rect = sel.getRangeAt(0).getBoundingClientRect()
-    if (rect.width < 1) return
-    setBubblePos({ top: rect.top, left: rect.left + rect.width / 2 })
+    positionBubble()
   }
+
+  // 画布滚动时仅在存在非空选区时合并帧重算浮动条位置，空选区滚动零开销
+  const handleCanvasScroll = () => {
+    if (!editor || editor.isDestroyed || editor.state.selection.empty) return
+    if (scrollBubbleRafRef.current) return
+    scrollBubbleRafRef.current = requestAnimationFrame(() => {
+      scrollBubbleRafRef.current = 0
+      positionBubble()
+    })
+  }
+
+  useEffect(() => () => cancelAnimationFrame(scrollBubbleRafRef.current), [])
 
   return (
     <div
@@ -1032,15 +1130,26 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
           editor.chain().focus().setTextSelection(res.pos).run()
         }
       }}
-      onScroll={updateBubble}
+      onScroll={handleCanvasScroll}
       onContextMenu={(e) => {
         if (!editor) return
         e.preventDefault()
         setCtxMenu({ x: e.clientX, y: e.clientY })
       }}
     >
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const file = e.target.files?.[0]
+          if (file && editor && !editor.isDestroyed) insertImageFile(editor.view, file, null)
+          e.target.value = ''
+        }}
+      />
       <CodeTerminal run={terminalRun} onClose={() => setTerminalRun(null)} />
-      <BubbleBar editor={editor} pos={bubblePos} onAi={onAi} onMultiAi={onMultiAi} />
+      <BubbleBar editor={editor} pos={bubblePos} onAi={onAi} onMultiAi={onMultiAi} onOpenLink={onOpenLink} />
       {/* AI 内联 diff 接受卡片 */}
       {aiInline && <AiAcceptCard editor={editor} diff={aiInline} onResolve={onResolveInline} />}
       {/* / 命令面板 */}
@@ -1051,10 +1160,13 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
           coords={slashMenu.coords}
           query={slashMenu.query}
           onClose={() => setSlashMenu(null)}
+          onDismiss={(pos) => { dismissedSlashPosRef.current = pos; setSlashMenu(null) }}
           onAi={onAi}
           onOpenFind={onOpenFind}
           onOpenHistory={onOpenHistory}
           onOpenExport={onOpenExport}
+          onOpenLink={onOpenLink}
+          onPickImage={() => imageInputRef.current?.click()}
         />
       )}
       <div className="page-wrap" ref={wrapRef}>

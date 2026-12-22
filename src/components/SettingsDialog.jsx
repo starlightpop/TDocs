@@ -79,6 +79,7 @@ function UpdateCard() {
 export default function SettingsDialog({
   onClose, themePref, setThemePref, themes, themeGroups, theme,
   lightKey, darkKey, setLightKey, setDarkKey, initialTab = 'general',
+  pageWidth = 'standard', setPageWidth, lineHeight = 'standard', setLineHeight, onOpenDataFolder,
 }) {
   const [tab, setTab] = useState(initialTab)
   useEffect(() => {
@@ -104,12 +105,45 @@ export default function SettingsDialog({
           <div className="settings-content">
             {tab === 'general' && (
               <div className="settings-page">
-                <h2>文档工作区</h2>
-                <div className="workspace-settings-card">
-                  <div className="workspace-kind-icon"><Icon name="doc" size={24} /></div>
-                  <div><strong>本地优先的连续文档</strong><p>所有文件使用统一的连续画布。内容自动保存在本机，并支持大纲、查找替换、版本历史、代码块和多格式导出。</p></div>
+                <h2>阅读与写作</h2>
+                <div className="settings-field-group">
+                  <label>正文版心宽度</label>
+                  <div className="settings-seg settings-seg-wide">
+                    <button className={pageWidth === 'narrow' ? 'active' : ''} onClick={() => setPageWidth?.('narrow')}>专注窄栏</button>
+                    <button className={pageWidth === 'standard' ? 'active' : ''} onClick={() => setPageWidth?.('standard')}>标准</button>
+                    <button className={pageWidth === 'wide' ? 'active' : ''} onClick={() => setPageWidth?.('wide')}>舒适宽屏</button>
+                  </div>
                 </div>
-                <div className="settings-note">0.2.0-preview 已移除未达到发布标准的 Word/A4/B5 试验功能。</div>
+                <div className="settings-field-group">
+                  <label>正文行距</label>
+                  <div className="settings-seg settings-seg-wide">
+                    <button className={lineHeight === 'compact' ? 'active' : ''} onClick={() => setLineHeight?.('compact')}>紧凑</button>
+                    <button className={lineHeight === 'standard' ? 'active' : ''} onClick={() => setLineHeight?.('standard')}>标准</button>
+                    <button className={lineHeight === 'relaxed' ? 'active' : ''} onClick={() => setLineHeight?.('relaxed')}>宽松</button>
+                  </div>
+                </div>
+                <div className="settings-field-group">
+                  <label>本地文档目录</label>
+                  <div className="settings-inline-row">
+                    <span className="settings-note">所有应用内文档自动同步为“文稿/TDocs”中的 Markdown 文件。</span>
+                    {onOpenDataFolder && (
+                      <button className="btn" onClick={onOpenDataFolder}>
+                        <Icon name="folderOpen" size={14} />打开文件夹
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="settings-field-group">
+                  <label>常用快捷键</label>
+                  <div className="shortcut-grid">
+                    <div><span>快速跳转文档 / 章节</span><kbd>⌘K</kbd></div>
+                    <div><span>新建文档</span><kbd>⌘N</kbd></div>
+                    <div><span>查找与替换</span><kbd>⌘F</kbd></div>
+                    <div><span>切换侧边栏</span><kbd>⌘\</kbd></div>
+                    <div><span>设置标题 1–6 / 正文</span><kbd>⌘⌥1–6 / 0</kbd></div>
+                    <div><span>打开设置</span><kbd>⌘,</kbd></div>
+                  </div>
+                </div>
               </div>
             )}
             {tab === 'appearance' && (

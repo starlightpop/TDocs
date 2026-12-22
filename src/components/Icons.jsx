@@ -141,6 +141,12 @@ export const Icons = {
   alert: (
     <svg viewBox="0 0 24 24" {...p}><path d="M12 3 2 21h20z" /><path d="M12 9v5" /><circle cx="12" cy="17.5" r="0.9" fill="currentColor" stroke="none" /></svg>
   ),
+  history: (
+    <svg viewBox="0 0 24 24" {...p}><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /><path d="M12 7v5l3 2" /></svg>
+  ),
+  info: (
+    <svg viewBox="0 0 24 24" {...p}><circle cx="12" cy="12" r="9" /><path d="M12 16v-4" /><circle cx="12" cy="8" r="0.9" fill="currentColor" stroke="none" /></svg>
+  ),
 }
 
 export function Icon({ name, size = 18, style }) {

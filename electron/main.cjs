@@ -401,6 +401,7 @@ function buildMenu() {
   const template = [
     ...(isMac ? [{ role: 'appMenu' }] : []),
     { label: '文件', submenu: [
+      { id: 'new-doc', label: '新建文档', accelerator: 'CmdOrCtrl+N', click: () => queueFileEvent({ kind: 'command', command: 'newDoc' }) },
       { id: 'open-file', label: '打开文件…', accelerator: 'CmdOrCtrl+O', click: () => queueFileEvent({ kind: 'command', command: 'open' }) },
       { id: 'save-file', label: '保存文件', accelerator: 'CmdOrCtrl+S', click: () => queueFileEvent({ kind: 'command', command: 'save' }) },
       { id: 'save-file-as', label: '另存为 Markdown…', accelerator: 'CmdOrCtrl+Shift+S', click: () => queueFileEvent({ kind: 'command', command: 'saveAs' }) },

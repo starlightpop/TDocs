@@ -44,12 +44,12 @@ const FONT_FAMILIES = [
 const HIGHLIGHT_COLORS = [
   '#ffe58a', '#ffd3a3', '#ffb3b5', '#ffc9e2', '#d5b8ff', '#b8d4ff',
   '#a8e6d2', '#d3f2b6', '#fff3bf', '#c3fae8', '#d0ebff', '#e7e9ee',
-  '#f5c6aa', '#b197fc', '#63e6be',
+  '#f5c6aa', '#b197fc', '#63e6be', 'transparent',
 ]
 function TB({ icon, title, active, disabled, onClick }) {
   return (
     <button
-      className={`icon-btn${active ? ' active' : ''}`}
+      className={`icon-btn tip-bottom${active ? ' active' : ''}`}
       data-tip={title}
       aria-label={title}
       disabled={disabled}
@@ -67,7 +67,7 @@ function FormatAction({ icon, label, active, onClick }) {
   </button>
 }
 
-export default function Toolbar({ editor, onAi }) {
+export default function Toolbar({ editor, onAi, onOpenLink }) {
   const [showTextColor, setShowTextColor] = useState(false)
   const [showHighlight, setShowHighlight] = useState(false)
   const [showTableGrid, setShowTableGrid] = useState(false)
@@ -99,7 +99,10 @@ export default function Toolbar({ editor, onAi }) {
     return () => window.removeEventListener('keydown', escape)
   }, [])
 
-  if (!editor) return null
+  // 切换文档时编辑器短暂重建：保留等高占位栏，避免正文区上下跳动 48px
+  if (!editor) {
+    return <div className="toolbar grouped-toolbar toolbar-loading" role="toolbar" aria-label="正文格式" aria-hidden="true" />
+  }
 
   const inCodeBlock = editor.isActive('codeBlock')
   if (inCodeBlock) {
@@ -141,14 +144,7 @@ export default function Toolbar({ editor, onAi }) {
   }
 
   const setLink = () => {
-    if (editor.isActive('link')) {
-      editor.chain().focus().unsetLink().run()
-      return
-    }
-    const url = window.prompt('输入链接地址', 'https://')
-    if (url && url !== 'https://') {
-      editor.chain().focus().extendMarkRange('link').setLink({ href: url }).run()
-    }
+    onOpenLink?.()
   }
 
   const insertImage = (file) => {
@@ -239,7 +235,7 @@ export default function Toolbar({ editor, onAi }) {
           <div className="menu font-menu" onClick={(e) => e.stopPropagation()}>
             <button
               className={`menu-item${!editor.getAttributes('textStyle').fontSize ? ' active' : ''}`}
-              onClick={() => { editor.chain().focus().setMark('textStyle', { fontSize: null }).run(); setShowFontSize(false) }}
+              onClick={() => { editor.chain().focus().setMark('textStyle', { fontSize: null }).run(); closePopovers() }}
             >
               <span>默认</span>
               {!editor.getAttributes('textStyle').fontSize && <span className="menu-item-check">✓</span>}
@@ -251,7 +247,7 @@ export default function Toolbar({ editor, onAi }) {
                 <button
                   key={label}
                   className={`menu-item${Math.abs(cur - v) < 0.01 ? ' active' : ''}`}
-                  onClick={() => { editor.chain().focus().setMark('textStyle', { fontSize: `${v}px` }).run(); setShowFontSize(false) }}
+                  onClick={() => { editor.chain().focus().setMark('textStyle', { fontSize: `${v}px` }).run(); closePopovers() }}
                 >
                   <span>{label}</span>
                   {Math.abs(cur - v) < 0.01 && <span className="menu-item-check">✓</span>}
@@ -265,7 +261,7 @@ export default function Toolbar({ editor, onAi }) {
                 <button
                   key={v}
                   className={`menu-item${Math.abs(cur - v) < 0.01 ? ' active' : ''}`}
-                  onClick={() => { editor.chain().focus().setMark('textStyle', { fontSize: `${v}px` }).run(); setShowFontSize(false) }}
+                  onClick={() => { editor.chain().focus().setMark('textStyle', { fontSize: `${v}px` }).run(); closePopovers() }}
                 >
                   <span>{v}px</span>
                   {Math.abs(cur - v) < 0.01 && <span className="menu-item-check">✓</span>}
@@ -297,7 +293,7 @@ export default function Toolbar({ editor, onAi }) {
                   key={label}
                   className={`menu-item${cur === v ? ' active' : ''}`}
                   style={{ fontFamily: v || undefined }}
-                  onClick={() => { editor.chain().focus().setMark('textStyle', { fontFamily: v || null }).run(); setShowFontFamily(false) }}
+                  onClick={() => { editor.chain().focus().setMark('textStyle', { fontFamily: v || null }).run(); closePopovers() }}
                 >
                   <span>{label}</span>
                   {cur === v && <span className="menu-item-check">✓</span>}
@@ -322,8 +318,8 @@ export default function Toolbar({ editor, onAi }) {
       <TB icon="underline" title="下划线 (⌘U)" active={editor.isActive('underline')} onClick={() => editor.chain().focus().toggleUnderline().run()} />
       {/* 文字颜色 */}
       <div className="menu-wrap">
-        <button className="color-btn" data-tip="文字颜色" aria-label="文字颜色" onClick={() => { const next = !showTextColor; closePopovers(); setShowTextColor(next) }}>
-          A<div className="bar" />
+        <button className="color-btn tip-bottom" data-tip="文字颜色" aria-label="文字颜色" onMouseDown={(e) => e.preventDefault()} onClick={() => { const next = !showTextColor; closePopovers(); setShowTextColor(next) }}>
+          A<div className="bar" style={{ background: editor.getAttributes('textStyle').color || 'var(--accent)' }} />
         </button>
         {showTextColor && (
           <div className="color-popover" onClick={(e) => e.stopPropagation()}>
@@ -342,16 +338,17 @@ export default function Toolbar({ editor, onAi }) {
 
       {/* 高亮 */}
       <div className="menu-wrap">
-        <button className="color-btn" data-tip="高亮背景" aria-label="高亮背景" onClick={() => { const next = !showHighlight; closePopovers(); setShowHighlight(next) }}>
+        <button className="color-btn tip-bottom" data-tip="高亮背景" aria-label="高亮背景" onMouseDown={(e) => e.preventDefault()} onClick={() => { const next = !showHighlight; closePopovers(); setShowHighlight(next) }}>
           <Icon name="highlight" size={15} />
         </button>
         {showHighlight && (
-          <div className="color-popover">
+          <div className="color-popover" onClick={(e) => e.stopPropagation()}>
             {HIGHLIGHT_COLORS.map((c, i) => (
               <button
                 key={i}
-                className="color-swatch"
-                style={{ background: c === 'transparent' ? undefined : c }}
+                className={`color-swatch${c === 'transparent' ? ' none' : ''}`}
+                title={c === 'transparent' ? '清除高亮' : undefined}
+                style={c === 'transparent' ? undefined : { background: c }}
                 onClick={() => {
                   if (c === 'transparent') editor.chain().focus().unsetHighlight().run()
                   else editor.chain().focus().toggleHighlight({ color: c }).run()
@@ -430,7 +427,7 @@ export default function Toolbar({ editor, onAi }) {
         style={{ display: 'none' }}
         onChange={(e) => { insertImage(e.target.files?.[0]); e.target.value = '' }}
       />
-      <button className="ai-btn" data-tip="AI 改写（调用大模型修改内容）" onMouseDown={(event) => event.preventDefault()} onClick={onAi}>
+      <button className="ai-btn tip-bottom tip-right" data-tip="AI 改写（调用大模型修改内容）" onMouseDown={(event) => event.preventDefault()} onClick={onAi}>
         <Icon name="sparkle" size={15} />AI
       </button>
     </div>

@@ -1,20 +1,35 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import ChapterCopyButton from './ChapterCopyButton.jsx'
 import { Icon } from './Icons.jsx'
 import { scrollToHeadingByIndex, setHeadingsLevel } from '../lib/headings.js'
 
 /**
  * 大纲面板
- * - 单击：跳转到标题
+ * - 单击：直接跳转到标题（不弹出批量编辑条，避免列表跳动）
  * - ⌘(Mac)/Ctrl(Win) + 点击：多选 / 取消选择
  * - Shift + 点击：从锚点范围选择
- * - 鼠标按住拖拽：框选一段标题
+ * - 鼠标按住拖拽跨越两项及以上：框选一段标题
  */
 export default function Outline({ headings, editor, activeIndex, onJump, onClose }) {
   const [selected, setSelected] = useState(() => new Set())
   const [dragging, setDragging] = useState(false)
+  const [filter, setFilter] = useState('')
   const dragRef = useRef(null)
   const listRef = useRef(null)
+
+  const filteredHeadings = useMemo(() => {
+    const q = filter.trim().toLocaleLowerCase()
+    const indexed = headings.map((h, i) => ({ ...h, originalIndex: i }))
+    if (!q) return indexed
+    return indexed.filter((h) => h.text.toLocaleLowerCase().includes(q))
+  }, [headings, filter])
+
+  // 自动跟随当前阅读/编辑章节，长篇大纲不再停留在第 1 章
+  useEffect(() => {
+    if (activeIndex < 0 || dragging || filter.trim()) return
+    const el = listRef.current?.querySelector(`.outline-row[data-idx="${activeIndex}"]`)
+    el?.scrollIntoView({ block: 'nearest' })
+  }, [activeIndex, dragging, filter])
 
   const rangeSet = (a, b) => {
     const s = new Set()
@@ -31,7 +46,7 @@ export default function Outline({ headings, editor, activeIndex, onJump, onClose
     if (e.button !== 0) return
     const additive = e.metaKey || e.ctrlKey
     if (e.shiftKey) {
-      const anchor = dragRef.current?.anchor ?? i
+      const anchor = dragRef.current?.anchor ?? (activeIndex >= 0 ? activeIndex : i)
       setSelected(rangeSet(anchor, i))
       e.preventDefault()
       return
@@ -45,25 +60,24 @@ export default function Outline({ headings, editor, activeIndex, onJump, onClose
       })
       dragRef.current = { anchor: i, additive: true, moved: false }
     } else {
+      // 普通单击不在 mousedown 阶段修改 selected，避免批量操作栏突然弹出把列表顶下去
       dragRef.current = { anchor: i, additive: false, moved: false, fromBlank: false }
-      setSelected(new Set([i]))
     }
     setDragging(true)
     e.preventDefault()
   }
 
-  // 从空白区域按下：以最近的一行为起点开始拖拽选择
   const nearestIndex = (clientY) => {
     const rows = listRef.current?.querySelectorAll('.outline-row')
     if (!rows?.length) return null
-    let best = 0
+    let best = Number(rows[0].dataset.idx)
     let bestDist = Infinity
-    rows.forEach((r, i) => {
+    rows.forEach((r) => {
       const rect = r.getBoundingClientRect()
       const d = Math.abs(clientY - (rect.top + rect.height / 2))
       if (d < bestDist) {
         bestDist = d
-        best = i
+        best = Number(r.dataset.idx)
       }
     })
     return best
@@ -71,11 +85,10 @@ export default function Outline({ headings, editor, activeIndex, onJump, onClose
 
   const onListMouseDown = (e) => {
     if (e.button !== 0) return
-    if (e.target.closest('.outline-row')) return // 行内由 onItemMouseDown 处理
+    if (e.target.closest('.outline-row')) return
     const i = nearestIndex(e.clientY)
     if (i == null) return
     dragRef.current = { anchor: i, additive: false, moved: false, fromBlank: true }
-    setSelected(new Set([i]))
     setDragging(true)
     e.preventDefault()
   }
@@ -85,11 +98,15 @@ export default function Outline({ headings, editor, activeIndex, onJump, onClose
     if (!st || !(e.buttons & 1)) return
     const j = indexFromEvent(e)
     if (j == null || st.additive) return
-    if (j !== st.anchor) st.moved = true
-    setSelected(rangeSet(st.anchor, j))
+    if (j !== st.anchor) {
+      st.moved = true
+      setSelected(rangeSet(st.anchor, j))
+    } else if (st.moved) {
+      setSelected(rangeSet(st.anchor, j))
+    }
   }
 
-  // 拖拽结束时：若无拖动且无修饰键且起点在行上 → 视为单击跳转
+  // 拖拽结束时：无拖动且无修饰键 → 视为单击跳转，并清除旧的批量选择
   useEffect(() => {
     if (!dragging) return
     const up = (e) => {
@@ -97,6 +114,7 @@ export default function Outline({ headings, editor, activeIndex, onJump, onClose
       dragRef.current = null
       setDragging(false)
       if (st && !st.moved && !st.additive && !st.fromBlank && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+        setSelected(new Set())
         jump(st.anchor)
       }
     }
@@ -126,18 +144,37 @@ export default function Outline({ headings, editor, activeIndex, onJump, onClose
         <div className="outline-header-actions">
           <button
             className="icon-btn"
-            title={selected.size === headings.length && headings.length ? '取消全选' : '全选'}
+            title={selected.size === headings.length && headings.length ? '取消全选' : '全选标题以批量调整级别'}
+            aria-label={selected.size === headings.length && headings.length ? '取消全选' : '全选'}
             onClick={selectAll}
           >
             <Icon name="taskList" size={15} />
           </button>
-          <button className="icon-btn" title="关闭大纲" onClick={onClose}>
+          <button className="icon-btn" title="关闭大纲" aria-label="关闭大纲" onClick={onClose}>
             <Icon name="x" size={15} />
           </button>
         </div>
       </div>
 
-      {selected.size > 0 ? (
+      {headings.length >= 12 && (
+        <div className="outline-filter">
+          <span className="outline-filter-icon"><Icon name="search" size={13} /></span>
+          <input
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Escape') setFilter('') }}
+            placeholder="筛选章节标题…"
+            aria-label="筛选章节标题"
+          />
+          {filter && (
+            <button className="icon-btn outline-filter-clear" aria-label="清除章节筛选" onClick={() => setFilter('')}>
+              <Icon name="x" size={11} />
+            </button>
+          )}
+        </div>
+      )}
+
+      {selected.size > 0 && (
         <div className="outline-actions">
           <span className="outline-actions-label">
             已选 {selected.size} 项
@@ -148,10 +185,6 @@ export default function Outline({ headings, editor, activeIndex, onJump, onClose
           <button className="btn" onClick={() => applyLevel(3)}>标题3</button>
           <button className="btn" onClick={() => applyLevel(null)}>正文</button>
         </div>
-      ) : (
-        headings.length > 0 && (
-          <div className="outline-hint">拖拽或 ⌘/Ctrl+点击可多选标题</div>
-        )
       )}
 
       <div
@@ -161,21 +194,27 @@ export default function Outline({ headings, editor, activeIndex, onJump, onClose
         onMouseDown={onListMouseDown}
       >
         {headings.length === 0 && (
-          <div className="outline-empty">暂无标题，使用「标题 1/2/3」样式后可在此快速跳转</div>
+          <div className="outline-empty">暂无标题，使用「标题 1/2/3」或 ⌘⌥1–6 后可在此快速跳转</div>
         )}
-        {headings.map((h, i) => (
-          <div
-            key={`${i}-${h.text}`}
-            data-idx={i}
-            className={`outline-row${i === activeIndex ? ' active' : ''}${selected.has(i) ? ' selected' : ''}`}
-            onMouseDown={(e) => onItemMouseDown(e, i)}
-          >
-            <span className={`outline-item lv-${h.level}`} title={h.text}>
-              {h.text}
-            </span>
-            <ChapterCopyButton editor={editor} index={i} title={h.text} onCopied={() => jump(i)} />
-          </div>
-        ))}
+        {headings.length > 0 && filteredHeadings.length === 0 && (
+          <div className="outline-empty">没有匹配的章节标题</div>
+        )}
+        {filteredHeadings.map((h) => {
+          const i = h.originalIndex
+          return (
+            <div
+              key={`${i}-${h.text}`}
+              data-idx={i}
+              className={`outline-row${i === activeIndex ? ' active' : ''}${selected.has(i) ? ' selected' : ''}`}
+              onMouseDown={(e) => onItemMouseDown(e, i)}
+            >
+              <span className={`outline-item lv-${h.level}`} title={h.text}>
+                {h.text}
+              </span>
+              <ChapterCopyButton editor={editor} index={i} title={h.text} onCopied={() => jump(i)} />
+            </div>
+          )
+        })}
       </div>
     </aside>
   )

@@ -1,4 +1,4 @@
-// 选中文字后的浮动格式工具条（飞书式：自定位浮动条，内部下拉悬停展开，箭头旋转）
+// 选中文字后的浮动格式工具条（自定位防越界、实时反映格式激活状态）
 // 多选区批量改写：用户 ⌘/Ctrl + 多选 → 触发 onMultiAi，回传多个 range 给上层。
 import { useEffect, useRef, useState } from 'react'
 import { Icon } from './Icons.jsx'
@@ -21,11 +21,23 @@ const BLOCK_ITEMS = [
   ['h4', '标题 4'], ['h5', '标题 5'], ['h6', '标题 6'],
 ]
 
-export default function BubbleBar({ editor, pos, onAi, onMultiAi }) {
+export default function BubbleBar({ editor, pos, onAi, onMultiAi, onOpenLink }) {
   const [hoverMenu, setHoverMenu] = useState(null) // 'block' | 'color' | 'align'
   const [multiOn, setMultiOn] = useState(false)
   const [multiCount, setMultiCount] = useState(0)
+  const [, setRevision] = useState(0)
   const closeTimer = useRef(null)
+  const wrapRef = useRef(null)
+
+  // 仅在浮动条可见时订阅编辑器事务，实时更新 B/I/U/S/对齐/链接等高亮状态
+  useEffect(() => {
+    if (!editor || !pos) return undefined
+    const refresh = () => setRevision((v) => v + 1)
+    editor.on('transaction', refresh)
+    return () => editor.off('transaction', refresh)
+  }, [editor, Boolean(pos)])
+
+  useEffect(() => () => clearTimeout(closeTimer.current), [])
 
   const hoverOpen = (name) => {
     clearTimeout(closeTimer.current)
@@ -43,15 +55,8 @@ export default function BubbleBar({ editor, pos, onAi, onMultiAi }) {
     chain.run()
   }
 
-  const setLink = () => {
-    if (editor.isActive('link')) {
-      editor.chain().focus().unsetLink().run()
-      return
-    }
-    const url = window.prompt('输入链接地址', 'https://')
-    if (url && url !== 'https://') {
-      editor.chain().focus().extendMarkRange('link').setLink({ href: url }).run()
-    }
+  const handleLinkClick = () => {
+    onOpenLink?.()
   }
 
   // 监听多选区开关状态 → 按钮高亮 + 计数器
@@ -68,10 +73,25 @@ export default function BubbleBar({ editor, pos, onAi, onMultiAi }) {
   const inCode = $from?.parent?.type?.name === 'codeBlock' || $to?.parent?.type?.name === 'codeBlock'
   if (!editor || !pos || inCode) return null
 
+  // 视口与工具栏边界保护：靠近顶部时自动翻转到选区下方，左右不超出窗口
+  const barWidth = wrapRef.current?.offsetWidth || 380
+  const barHeight = 40
+  const minTop = Math.max(pos.canvasTop ?? 108, 64) + 6
+  const maxBottom = Math.min(pos.canvasBottom ?? (window.innerHeight - 34), window.innerHeight - 34) - 6
+  let top = pos.top - barHeight - 8
+  if (top < minTop) {
+    const below = (pos.bottom ?? (pos.top + 24)) + 8
+    top = below + barHeight <= maxBottom ? below : Math.max(minTop, Math.min(maxBottom - barHeight, below))
+  }
+  const half = barWidth / 2
+  const left = Math.max(12 + half, Math.min(window.innerWidth - 12 - half, pos.left))
+  const currentColor = editor.getAttributes('textStyle').color || ''
+
   return (
     <div
+      ref={wrapRef}
       className="bubble-wrap"
-      style={{ top: pos.top - 46, left: pos.left, transform: 'translateX(-50%)' }}
+      style={{ top, left, transform: 'translateX(-50%)' }}
       onMouseDown={(e) => e.preventDefault() /* 防止点击浮动条让选区消失 */}
     >
       <div className="bubble-bar">
@@ -103,17 +123,17 @@ export default function BubbleBar({ editor, pos, onAi, onMultiAi }) {
         </div>
 
         <div className="bm-sep" />
-        <button className="bm-btn" title="加粗 (⌘B)" onClick={() => editor.chain().focus().toggleBold().run()}>B</button>
-        <button className="bm-btn" title="斜体 (⌘I)" onClick={() => editor.chain().focus().toggleItalic().run()}>I</button>
-        <button className="bm-btn" title="下划线 (⌘U)" onClick={() => editor.chain().focus().toggleUnderline().run()}>U</button>
-        <button className="bm-btn" title="删除线" onClick={() => editor.chain().focus().toggleStrike().run()}>S</button>
+        <button className={`bm-btn${editor.isActive('bold') ? ' active' : ''}`} title="加粗 (⌘B)" onClick={() => editor.chain().focus().toggleBold().run()}>B</button>
+        <button className={`bm-btn${editor.isActive('italic') ? ' active' : ''}`} title="斜体 (⌘I)" onClick={() => editor.chain().focus().toggleItalic().run()}><em>I</em></button>
+        <button className={`bm-btn${editor.isActive('underline') ? ' active' : ''}`} title="下划线 (⌘U)" onClick={() => editor.chain().focus().toggleUnderline().run()}><u>U</u></button>
+        <button className={`bm-btn${editor.isActive('strike') ? ' active' : ''}`} title="删除线" onClick={() => editor.chain().focus().toggleStrike().run()}><s>S</s></button>
         <div className="bm-sep" />
 
         {/* A：文字颜色 + 背景，悬停展开 */}
         <div className="bm-item" onMouseEnter={() => hoverOpen('color')} onMouseLeave={hoverClose}>
           <button className={`bm-btn bm-color${hoverMenu === 'color' ? ' open' : ''}`} title="文字颜色 / 高亮背景">
             A
-            <span className="bm-bar" />
+            <span className="bm-bar" style={currentColor ? { background: currentColor, opacity: 1 } : undefined} />
             <Icon name="chevronDown" size={10} />
           </button>
           {hoverMenu === 'color' && (
@@ -136,9 +156,9 @@ export default function BubbleBar({ editor, pos, onAi, onMultiAi }) {
                 {BG_COLORS.map((c, i) => (
                   <button
                     key={i}
-                    className="color-swatch"
+                    className={`color-swatch${c === 'transparent' ? ' none' : ''}`}
                     style={c === 'transparent' ? undefined : { background: c }}
-                    title={c === 'transparent' ? '无背景' : ''}
+                    title={c === 'transparent' ? '清除高亮' : ''}
                     onClick={() => {
                       if (c === 'transparent') editor.chain().focus().unsetHighlight().run()
                       else editor.chain().focus().toggleHighlight({ color: c }).run()
@@ -181,7 +201,7 @@ export default function BubbleBar({ editor, pos, onAi, onMultiAi }) {
         </div>
 
         <div className="bm-sep" />
-        <button className={`bm-btn${editor.isActive('link') ? ' active' : ''}`} title="插入/移除链接" onClick={setLink}>
+        <button className={`bm-btn${editor.isActive('link') ? ' active' : ''}`} title="插入/编辑链接" onClick={handleLinkClick}>
           <Icon name="link" size={15} />
         </button>
         <div className="bm-sep" />
