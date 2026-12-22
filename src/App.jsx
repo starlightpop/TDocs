@@ -20,7 +20,8 @@ import {
   saveDocsLocalSync, loadDocumentSnapshot, nextSnapshotTimestamp, withTimeout,
 } from './lib/storage.js'
 import { exportHtml, exportMarkdown, exportText, exportDocx, exportEpub, documentToMarkdown } from './lib/exporter.js'
-import { scrollToHeadingByIndex, setHeadingsLevel } from './lib/headings.js'
+import { scrollToHeadingByIndex, setHeadingsLevel, chapterRange } from './lib/headings.js'
+import { computeTextStats } from './lib/textStats.js'
 import { renderMarkdown, sanitizeImportedHtml } from './lib/markdown.js'
 import { saveVersionSnapshot } from './lib/versionHistory.js'
 import { storage as idbStorage } from './lib/idb.js'
@@ -272,6 +273,8 @@ export default function App() {
   const [showFindReplace, setShowFindReplace] = useState(false)
   const [showVersionHistory, setShowVersionHistory] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [focusMode, setFocusMode] = useState(false)
+  const exportMenuRef = useRef(null)
   const [editor, setEditor] = useState(null)
   const editorRef = useRef(null)
   // 编辑器与标题输入合并后延迟提交；读取正文、切换、导出或退出前必须先立即提交。
@@ -737,12 +740,17 @@ export default function App() {
     setLinkDialog({ initialUrl, hasExisting })
   }, [])
 
-  // 桌面文档标准快捷键：查找、快速跳转、新建、侧边栏、设置、缩放与统一 Escape 关闭
+  // 桌面文档标准快捷键：查找、快速跳转、新建、侧边栏、专注模式、设置、缩放与统一 Escape 关闭
   useEffect(() => {
     const onKeyDown = (event) => {
       if (event.isComposing) return
       const mod = event.metaKey || event.ctrlKey
       const key = event.key.toLowerCase()
+      if (mod && !event.altKey && event.shiftKey && key === 'f') {
+        event.preventDefault()
+        setFocusMode((v) => !v)
+        return
+      }
       if (mod && !event.altKey && !event.shiftKey) {
         if (key === 'f') {
           event.preventDefault()
@@ -756,6 +764,7 @@ export default function App() {
         }
         if (key === '\\') {
           event.preventDefault()
+          setFocusMode(false)
           setSidebarCollapsed((v) => !v)
           return
         }
@@ -787,11 +796,12 @@ export default function App() {
         if (showFindReplace) { setShowFindReplace(false); return }
         if (showVersionHistory) { setShowVersionHistory(false); return }
         if (showExportMenu || zoomMenuOpen) { closeAllMenus(); return }
+        if (focusMode) { setFocusMode(false); return }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [openFindWithSelection, linkDialog, modal, showQuickJump, showFindReplace, showVersionHistory, showExportMenu, zoomMenuOpen])
+  }, [openFindWithSelection, linkDialog, modal, showQuickJump, showFindReplace, showVersionHistory, showExportMenu, zoomMenuOpen, focusMode])
 
   // ⌘/Ctrl + 滚轮调节字号
   useEffect(() => {
@@ -1402,13 +1412,27 @@ export default function App() {
     setZoomMenuOpen(false)
   }
 
-  // 点击外部关闭所有浮层菜单（互斥 + 全局关闭统一）
+  // 捕获阶段监听外部点击，确保点击应用任意其他按钮/菜单时导出和缩放菜单立即关闭
   useEffect(() => {
-    if (!showExportMenu && !zoomMenuOpen) return
-    const close = () => closeAllMenus()
-    setTimeout(() => window.addEventListener('click', close), 0)
-    return () => window.removeEventListener('click', close)
+    if (!showExportMenu && !zoomMenuOpen) return undefined
+    const onPointerDown = (event) => {
+      if (showExportMenu && exportMenuRef.current?.contains(event.target)) return
+      if (zoomMenuOpen && zoomAnchorRef.current?.contains(event.target)) return
+      closeAllMenus()
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    return () => window.removeEventListener('pointerdown', onPointerDown, true)
   }, [showExportMenu, zoomMenuOpen])
+
+  // 计算当前所在章节字数（多章节长篇写作核心指标，仅在切换章节或保存统计变化时计算）
+  const chapterWords = useMemo(() => {
+    if (!editor || editor.isDestroyed || !headings.length || activeHeadingIdx < 0 || activeHeadingIdx >= headings.length) return null
+    try {
+      const { from, to } = chapterRange(editor, activeHeadingIdx)
+      const text = editor.state.doc.textBetween(from, to, '\n')
+      return computeTextStats(text).words
+    } catch { return null }
+  }, [editor, headings, activeHeadingIdx, stats.words])
 
   const handleOutlineJump = (i) => {
     setActiveHeadingIdx(i)
@@ -1498,6 +1522,7 @@ export default function App() {
   return (
     <div
       className="app"
+      data-focus={focusMode ? 'true' : undefined}
       onDragOver={(e) => {
         // 允许外部文件拖入（应用内拖拽不影响）
         if ([...(e.dataTransfer.files || [])].some((f) => f.name && /\.(md|markdown|txt|html?)$/i.test(f.name))) {
@@ -1612,8 +1637,8 @@ export default function App() {
 
 
           {activeDoc && (
-            <div className="menu-wrap">
-              <button className="btn" onClick={(e) => { e.stopPropagation(); closeAllMenus(); setShowExportMenu(!showExportMenu) }}>
+            <div className="menu-wrap" ref={exportMenuRef}>
+              <button className="btn" onClick={(e) => { e.stopPropagation(); setZoomMenuOpen(false); setShowExportMenu((v) => !v) }}>
                 <Icon name="download" size={15} />导出
               </button>
               {showExportMenu && (
@@ -1661,7 +1686,7 @@ export default function App() {
           docs={docs}
           groups={groups}
           activeId={activeId}
-          collapsed={sidebarCollapsed}
+          collapsed={sidebarCollapsed || focusMode}
           headings={headings}
           editor={editor}
           onSelect={handleSelect}
@@ -1741,8 +1766,13 @@ export default function App() {
                 onOpenLink={openLinkDialog}
               />
               <div className="statusbar">
+                {chapterWords !== null && (
+                  <span className="statusbar-chapter" title={`当前章节：${headings[activeHeadingIdx]?.text || ''}`}>
+                    本章 {chapterWords.toLocaleString()} 字
+                  </span>
+                )}
                 <span title={`正文字数 ${stats.words.toLocaleString()} · 不含空白 ${(stats.nonSpaceChars ?? stats.chars).toLocaleString()} 字符 · 总计 ${stats.chars.toLocaleString()} 字符${stats.readMinutes ? ` · 预计阅读 ${stats.readMinutes} 分钟` : ''}`}>
-                  {stats.words.toLocaleString()} 字
+                  {chapterWords !== null ? `全文 ${stats.words.toLocaleString()} 字` : `${stats.words.toLocaleString()} 字`}
                 </span>
                 {stats.readMinutes > 0 && <span className="statusbar-subtle">约 {stats.readMinutes} 分钟</span>}
                 {selectedChars > 0 && <span className="statusbar-selected">已选 {selectedChars.toLocaleString()} 字符</span>}
@@ -1798,8 +1828,15 @@ export default function App() {
                     )}
                   </div>
                   <button
-                    className={`statusbar-link${showOutline ? ' active' : ''}`}
-                    onClick={() => { setShowVersionHistory(false); setShowOutline(!showOutline) }}
+                    className={`statusbar-link${focusMode ? ' active' : ''}`}
+                    title={focusMode ? '退出专注模式 (⇧⌘F / Esc)' : '专注写作模式 (⇧⌘F)'}
+                    onClick={() => setFocusMode((v) => !v)}
+                  >
+                    <Icon name="focus" size={12} />{focusMode ? '退出专注' : '专注'}
+                  </button>
+                  <button
+                    className={`statusbar-link${showOutline && !focusMode ? ' active' : ''}`}
+                    onClick={() => { setFocusMode(false); setShowVersionHistory(false); setShowOutline(!showOutline) }}
                   >
                     大纲 {headings.length ? `(${headings.length})` : ''}
                   </button>
@@ -1838,7 +1875,7 @@ export default function App() {
             />
           )}
           {/* AI 内联 diff 接受卡片（Editor 内渲染，这里只传状态） */}
-          {activeDoc && !activeDoc.filePath && showOutline && (
+          {activeDoc && !activeDoc.filePath && showOutline && !focusMode && (
             <Outline
               key={activeDoc.id}
               headings={headings}

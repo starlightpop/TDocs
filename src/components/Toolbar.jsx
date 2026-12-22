@@ -79,7 +79,9 @@ export default function Toolbar({ editor, onAi, onOpenLink }) {
   const [showInsert, setShowInsert] = useState(false)
   const [hoverCell, setHoverCell] = useState({ r: 0, c: 0 })
   const fileRef = useRef(null)
+  const toolbarRef = useRef(null)
   const [, setRevision] = useState(0)
+  const hasOpenPopover = showTextColor || showHighlight || showTableGrid || showBlockMenu || showFontSize || showFontFamily || showFormat || showParagraph || showInsert
 
   useEffect(() => {
     if (!editor) return undefined
@@ -87,6 +89,19 @@ export default function Toolbar({ editor, onAi, onOpenLink }) {
     editor.on('transaction', refresh)
     return () => editor.off('transaction', refresh)
   }, [editor])
+
+  // 捕获阶段监听工具栏外部点击，替代整屏遮罩层：点击侧栏/顶栏/正文一次即生效，且绝不残留卡死遮罩
+  useEffect(() => {
+    if (!hasOpenPopover) return undefined
+    const onPointerDown = (event) => {
+      if (toolbarRef.current?.contains(event.target)) return
+      setShowTextColor(false); setShowHighlight(false); setShowTableGrid(false)
+      setShowBlockMenu(false); setShowFontSize(false); setShowFontFamily(false)
+      setShowFormat(false); setShowParagraph(false); setShowInsert(false)
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    return () => window.removeEventListener('pointerdown', onPointerDown, true)
+  }, [hasOpenPopover])
 
   useEffect(() => {
     const escape = (event) => {
@@ -168,10 +183,7 @@ export default function Toolbar({ editor, onAi, onOpenLink }) {
   }
 
   return (
-    <div className="toolbar grouped-toolbar" role="toolbar" aria-label="正文格式">
-      {(showTextColor || showHighlight || showTableGrid || showBlockMenu || showFontSize || showFontFamily || showFormat || showParagraph || showInsert) && (
-        <div className="overlay" onClick={closePopovers} />
-      )}
+    <div ref={toolbarRef} className="toolbar grouped-toolbar" role="toolbar" aria-label="正文格式">
 
       <div className="toolbar-group" role="group" aria-label="编辑历史">
       <TB icon="undo" title="撤销 (⌘Z)" disabled={!editor.can().undo()} onClick={() => editor.chain().focus().undo().run()} />

@@ -147,6 +147,18 @@ export const Icons = {
   info: (
     <svg viewBox="0 0 24 24" {...p}><circle cx="12" cy="12" r="9" /><path d="M12 16v-4" /><circle cx="12" cy="8" r="0.9" fill="currentColor" stroke="none" /></svg>
   ),
+  sort: (
+    <svg viewBox="0 0 24 24" {...p}><path d="M4 7h11M4 12h8M4 17h5M17 6v12m0 0-3-3m3 3 3-3" /></svg>
+  ),
+  focus: (
+    <svg viewBox="0 0 24 24" {...p}><path d="M4 9V5a1 1 0 0 1 1-1h4M20 9V5a1 1 0 0 0-1-1h-4M4 15v4a1 1 0 0 0 1 1h4M20 15v4a1 1 0 0 1-1 1h-4" /></svg>
+  ),
+  arrowUp: (
+    <svg viewBox="0 0 24 24" {...p}><path d="M12 19V5m0 0-5 5m5-5 5 5" /></svg>
+  ),
+  externalLink: (
+    <svg viewBox="0 0 24 24" {...p}><path d="M14 5h5v5M10 14 19 5M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5" /></svg>
+  ),
 }
 
 export function Icon({ name, size = 18, style }) {

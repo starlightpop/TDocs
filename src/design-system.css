@@ -770,3 +770,200 @@ html.platform-mac .topbar-navigation { width: calc(min(var(--library-sidebar-wid
   font-size: 11px;
   font-family: var(--font-sans);
 }
+
+/* 0.2.23 — 全套主题与按键色彩同步、三点菜单保持态、链接浮层与专注写作模式 */
+.btn,
+.topbar-right .btn,
+.tb-block-btn,
+.outline-actions .btn,
+.markdown-modes .btn {
+  background: var(--control-bg, var(--surface));
+  border-color: var(--control-border, var(--border));
+  color: var(--text);
+}
+.btn:hover,
+.topbar-right .btn:hover,
+.tb-block-btn:hover,
+.outline-actions .btn:hover {
+  background: var(--control-hover, var(--surface-2));
+  border-color: var(--border-strong);
+}
+.btn-primary,
+.btn-primary:hover {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-text);
+}
+.btn-primary:hover {
+  background: var(--accent-hover);
+}
+
+/* 侧栏主按钮与主题色调统一：新建文档走主题强调色，打开按钮走主题协调底色而非突兀纯白 */
+.library-sidebar .sidebar-primary-actions > .btn {
+  background: var(--control-bg, var(--surface));
+  border: 1px solid var(--control-border, var(--border));
+  color: var(--text);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 5%, transparent);
+}
+.library-sidebar .sidebar-primary-actions > .btn:hover {
+  background: var(--control-hover, var(--surface-2));
+  border-color: var(--border-strong);
+}
+.library-sidebar .sidebar-primary-actions > .new-doc-button {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-text);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.library-sidebar .sidebar-primary-actions > .new-doc-button:hover {
+  background: var(--accent-hover);
+  border-color: transparent;
+}
+
+/* AI 按钮与当前主题色协调过渡，不再在绿色/粉色主题里出现违和紫色 */
+.ai-btn {
+  background: linear-gradient(135deg, var(--accent), var(--accent-hover));
+  color: var(--accent-text);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+/* 纸张与所有面板底色与主题同步，光标使用主题强调色 */
+.main[data-workspace="document"] .document-page {
+  background: var(--page-bg);
+  border-color: color-mix(in srgb, var(--border) 78%, transparent);
+}
+.editor-content {
+  caret-color: var(--accent);
+}
+.outline-panel,
+.version-history,
+.settings-dialog,
+.markdown-file-editor {
+  background: var(--chrome-bg, var(--surface));
+}
+.settings-nav {
+  background: var(--sidebar-bg, var(--surface-2));
+}
+.settings-theme-card {
+  background: var(--control-bg, var(--surface));
+}
+.settings-seg button {
+  background: var(--control-bg, var(--surface));
+  border-color: var(--control-border, var(--border));
+}
+.settings-seg button.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.bubble-bar,
+.slash-menu,
+.color-popover,
+.table-grid-pop,
+.toolbar-font-controls {
+  background: color-mix(in srgb, var(--chrome-bg, var(--surface)) 97%, transparent);
+}
+
+/* 三点菜单打开时保持对应文档/文件夹行和按钮的视觉关联 */
+.library-sidebar .doc-item.active:focus-within,
+.library-sidebar .doc-item.active:focus-within .doc-item-title,
+.library-sidebar .doc-item.active:focus-within > span,
+.library-sidebar .doc-item.active:focus-within .doc-more-btn {
+  color: var(--accent-text);
+}
+.library-sidebar .doc-item.menu-open,
+.library-sidebar .group-header.menu-open {
+  background: var(--accent-soft);
+}
+.library-sidebar .doc-item.menu-open .doc-more-btn,
+.library-sidebar .group-header.menu-open .group-actions {
+  opacity: 1;
+}
+.menu-item.focused,
+.ctx-item.focused > .menu-item {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+/* 链接轻浮层（光标进入正文链接时显示） */
+.link-popover {
+  position: fixed;
+  z-index: 520;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 320px;
+  padding: 4px 6px 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: color-mix(in srgb, var(--chrome-bg, var(--surface)) 97%, transparent);
+  box-shadow: var(--panel-shadow);
+  backdrop-filter: blur(16px);
+}
+.link-popover-url {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--accent);
+  margin-right: 4px;
+}
+.link-popover .icon-btn {
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+}
+
+/* 长文档右下角“回到顶部”浮标 */
+.canvas-scroll-top {
+  position: fixed;
+  right: 24px;
+  bottom: 46px;
+  z-index: 420;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--control-border, var(--border));
+  border-radius: 999px !important;
+  background: color-mix(in srgb, var(--chrome-bg, var(--surface)) 92%, transparent);
+  color: var(--text-2);
+  box-shadow: var(--panel-shadow);
+  backdrop-filter: blur(12px);
+  cursor: pointer;
+  transition: transform 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.canvas-scroll-top:hover {
+  color: var(--accent);
+  background: var(--control-hover, var(--surface-2));
+  transform: translateY(-2px);
+}
+
+/* 状态栏章节字数与专注按钮 */
+.statusbar-chapter {
+  color: var(--text-2);
+  font-weight: 500;
+}
+.statusbar-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* 专注写作模式（⇧⌘F）：收起干扰栏，淡化顶部控件，移入时柔和显现 */
+.app[data-focus='true'] .topbar,
+.app[data-focus='true'] .toolbar,
+.app[data-focus='true'] .statusbar {
+  opacity: 0.35;
+  transition: opacity 0.2s ease;
+}
+.app[data-focus='true'] .topbar:hover,
+.app[data-focus='true'] .topbar:focus-within,
+.app[data-focus='true'] .toolbar:hover,
+.app[data-focus='true'] .toolbar:focus-within,
+.app[data-focus='true'] .statusbar:hover {
+  opacity: 1;
+}

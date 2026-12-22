@@ -616,6 +616,10 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
   const imageInputRef = useRef(null)
   // 选中文字浮动条位置
   const [bubblePos, setBubblePos] = useState(null)
+  // 光标落在链接上时的轻浮层（打开 / 编辑 / 移除）
+  const [linkPopover, setLinkPopover] = useState(null)
+  // 长文档滚动超过一定距离时显示“回到顶部”浮标
+  const [showScrollTop, setShowScrollTop] = useState(false)
   const canvasRef = useRef(null)
   const scrollBubbleRafRef = useRef(0)
   // / 命令面板状态
@@ -1068,12 +1072,31 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
     if (!editor || editor.isDestroyed) return
     const { from, to, $from, $to } = editor.state.selection
     const inCode = $from.parent.type.name === 'codeBlock' || $to.parent.type.name === 'codeBlock'
-    if (from === to || inCode) { setBubblePos(null); return }
+    if (inCode) { setBubblePos(null); setLinkPopover(null); return }
+    const canvasRect = canvasRef.current?.getBoundingClientRect()
+    // 空选区且光标落在链接上：弹出轻量链接浮层（打开 / 编辑 / 移除）
+    if (from === to) {
+      setBubblePos(null)
+      if (editor.isActive('link')) {
+        const href = editor.getAttributes('link').href || ''
+        if (href) {
+          try {
+            const coords = editor.view.coordsAtPos(from)
+            if (canvasRect && coords.bottom >= canvasRect.top && coords.top <= canvasRect.bottom) {
+              setLinkPopover({ href, top: coords.bottom + 8, left: Math.max(12, Math.min(window.innerWidth - 312, coords.left)) })
+              return
+            }
+          } catch { /* ignore */ }
+        }
+      }
+      setLinkPopover(null)
+      return
+    }
+    setLinkPopover(null)
     const sel = window.getSelection()
     if (!sel?.rangeCount) { setBubblePos(null); return }
     const rect = sel.getRangeAt(0).getBoundingClientRect()
     if (rect.width < 1 && rect.height < 1) { setBubblePos(null); return }
-    const canvasRect = canvasRef.current?.getBoundingClientRect()
     if (canvasRect && (rect.bottom < canvasRect.top + 4 || rect.top > canvasRect.bottom - 4)) {
       setBubblePos(null)
       return
@@ -1097,13 +1120,18 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
     positionBubble()
   }
 
-  // 画布滚动时仅在存在非空选区时合并帧重算浮动条位置，空选区滚动零开销
+  // 画布滚动时合并帧更新浮动条位置及“回到顶部”浮标可见态
   const handleCanvasScroll = () => {
-    if (!editor || editor.isDestroyed || editor.state.selection.empty) return
     if (scrollBubbleRafRef.current) return
     scrollBubbleRafRef.current = requestAnimationFrame(() => {
       scrollBubbleRafRef.current = 0
-      positionBubble()
+      const canvas = canvasRef.current
+      if (canvas) {
+        const shouldShow = canvas.scrollTop > 1400
+        setShowScrollTop((prev) => (prev === shouldShow ? prev : shouldShow))
+      }
+      if (!editor || editor.isDestroyed) return
+      if (!editor.state.selection.empty || editor.isActive('link')) positionBubble()
     })
   }
 
@@ -1150,6 +1178,52 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
       />
       <CodeTerminal run={terminalRun} onClose={() => setTerminalRun(null)} />
       <BubbleBar editor={editor} pos={bubblePos} onAi={onAi} onMultiAi={onMultiAi} onOpenLink={onOpenLink} />
+      {linkPopover && !bubblePos && (
+        <div
+          className="link-popover"
+          style={{ top: Math.min(linkPopover.top, window.innerHeight - 80), left: linkPopover.left }}
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <span className="link-popover-url" title={linkPopover.href}>{linkPopover.href}</span>
+          {/^https?:\/\//i.test(linkPopover.href) && (
+            <button
+              type="button"
+              className="icon-btn"
+              title="在浏览器中打开"
+              aria-label="在浏览器中打开链接"
+              onClick={() => {
+                if (window.tdocs?.openExternal) window.tdocs.openExternal(linkPopover.href)
+                else window.open(linkPopover.href, '_blank', 'noopener')
+              }}
+            >
+              <Icon name="externalLink" size={14} />
+            </button>
+          )}
+          <button type="button" className="icon-btn" title="编辑链接" aria-label="编辑链接" onClick={() => onOpenLink?.()}>
+            <Icon name="edit" size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title="移除链接"
+            aria-label="移除链接"
+            onClick={() => { editor?.chain().focus().extendMarkRange('link').unsetLink().run(); setLinkPopover(null) }}
+          >
+            <Icon name="x" size={14} />
+          </button>
+        </div>
+      )}
+      {showScrollTop && (
+        <button
+          type="button"
+          className="canvas-scroll-top"
+          aria-label="回到顶部"
+          title="回到文档顶部"
+          onClick={() => canvasRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+        >
+          <Icon name="arrowUp" size={16} />
+        </button>
+      )}
       {/* AI 内联 diff 接受卡片 */}
       {aiInline && <AiAcceptCard editor={editor} diff={aiInline} onResolve={onResolveInline} />}
       {/* / 命令面板 */}

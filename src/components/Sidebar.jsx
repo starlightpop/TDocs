@@ -5,8 +5,18 @@ import ContextMenu from './ContextMenu.jsx'
 import { formatTime, stripHtml } from '../lib/storage.js'
 
 const COLLAPSED_KEY = 'tdocs.sidebar.collapsedFolders'
+const SORT_KEY = 'tdocs.sidebar.sortBy'
+const SORT_MODES = [
+  { id: 'updated', label: '按修改时间' },
+  { id: 'title', label: '按名称排序' },
+  { id: 'created', label: '按创建时间' },
+]
 function readCollapsed() {
   try { return new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]')) } catch { return new Set() }
+}
+function readSort() {
+  const v = localStorage.getItem(SORT_KEY)
+  return SORT_MODES.some((m) => m.id === v) ? v : 'updated'
 }
 
 // 缓存每篇文档的小写纯文本：侧栏搜索时避免每次按键都用 DOMParser 重新解析数 MB 正文
@@ -29,6 +39,7 @@ export default function Sidebar({
   onToggleGroupPin, onRevealFile, onSaveFileAs,
 }) {
   const [query, setQuery] = useState('')
+  const [sortBy, setSortBy] = useState(readSort)
   const [ctxMenu, setCtxMenu] = useState(null)
   const [collapsedGroups, setCollapsedGroups] = useState(readCollapsed)
   const [selectedGroup, setSelectedGroup] = useState('')
@@ -49,14 +60,25 @@ export default function Sidebar({
     const liveIds = new Set(docs.map((d) => d.id))
     for (const id of plainTextCache.keys()) if (!liveIds.has(id)) plainTextCache.delete(id)
     const q = query.trim().toLocaleLowerCase()
+    const compare = (a, b) => {
+      const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
+      if (pinDiff) return pinDiff
+      if (sortBy === 'title') {
+        return (a.title || '').localeCompare(b.title || '', 'zh-CN', { numeric: true })
+      }
+      if (sortBy === 'created') {
+        return (b.createdAt || 0) - (a.createdAt || 0)
+      }
+      return (b.updatedAt || 0) - (a.updatedAt || 0)
+    }
     return docs.filter((doc) => {
       if (!q) return true
       if ((doc.title || '').toLocaleLowerCase().includes(q)) return true
       if (groupName(doc.group).toLocaleLowerCase().includes(q)) return true
       return cachedPlainTextLower(doc).includes(q)
-    }).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
+    }).sort(compare)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [docs, groups, query])
+  }, [docs, groups, query, sortBy])
   const orderedGroups = useMemo(
     () => [...groups].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))),
     [groups],
@@ -88,6 +110,7 @@ export default function Sidebar({
   }, [activeId, Boolean(activeDoc), activeDoc?.group, searching])
   useEffect(() => { localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsedGroups])) }, [collapsedGroups])
   useEffect(() => { localStorage.setItem('tdocs.sidebar.width', String(width)) }, [width])
+  useEffect(() => { localStorage.setItem(SORT_KEY, sortBy) }, [sortBy])
 
   const toggleGroup = (id) => setCollapsedGroups((previous) => {
     const next = new Set(previous)
@@ -99,10 +122,22 @@ export default function Sidebar({
     setCollapsedGroups((previous) => { const next = new Set(previous); next.delete(id); return next })
     onCreate(id)
   }
-  const showMenu = (event, items) => {
+  const showMenu = (event, items, menuKey = '') => {
     event.preventDefault(); event.stopPropagation()
+    const isButton = event.type !== 'contextmenu'
+    // 再次点击同一个“三个点”按钮直接收起菜单，不再反复重开
+    if (isButton && menuKey && ctxMenu?.menuKey === menuKey) {
+      setCtxMenu(null)
+      return
+    }
     const rect = event.currentTarget.getBoundingClientRect()
-    setCtxMenu({ x: event.type === 'contextmenu' ? event.clientX : rect.left, y: event.type === 'contextmenu' ? event.clientY : rect.bottom + 3, items })
+    setCtxMenu({
+      x: isButton ? rect.left : event.clientX,
+      y: isButton ? rect.bottom + 4 : event.clientY,
+      items,
+      menuKey,
+      anchorEl: isButton ? event.currentTarget : null,
+    })
   }
   const renameDoc = (doc, suggestFromContent = false) => {
     editCancelled.current = false
@@ -172,7 +207,7 @@ export default function Sidebar({
   }
   const renderDoc = (doc) => (
     <div key={doc.id} className="doc-item-wrap">
-      <div className={`doc-item${doc.id === activeId ? ' active' : ''}`} data-doc-id={doc.id}
+      <div className={`doc-item${doc.id === activeId ? ' active' : ''}${ctxMenu?.menuKey === `doc:${doc.id}` ? ' menu-open' : ''}`} data-doc-id={doc.id}
         title={`${doc.title}\n${doc.filePath || doc.libraryPath || groupName(doc.group)}\n${formatTime(doc.updatedAt)}`}
         tabIndex={0} aria-current={doc.id === activeId ? 'page' : undefined}
         onClick={() => { if (editingDocId !== doc.id) onSelect(doc.id) }}
@@ -184,7 +219,7 @@ export default function Sidebar({
         }}
         draggable={!doc.filePath && !doc.isWelcome && editingDocId !== doc.id}
         onDragStart={(event) => startDrag(event, 'text/tdocs-doc', doc.id, doc.title)}
-        onContextMenu={(event) => showMenu(event, docMenuItems(doc))}>
+        onContextMenu={(event) => showMenu(event, docMenuItems(doc), `doc:${doc.id}`)}>
         <Icon name={doc.filePath ? 'link' : 'doc'} size={15} />
         {editingDocId === doc.id ? <input className="doc-title-input doc-rename-input" autoFocus value={docEditName}
           onChange={(event) => setDocEditName(event.target.value)} onClick={(event) => event.stopPropagation()}
@@ -198,8 +233,8 @@ export default function Sidebar({
           </div>}
         {doc.pinned && <span className="doc-pin" title="置顶"><Icon name="pin" size={11} /></span>}
         {doc.filePath && doc.markdown !== doc.savedMarkdown && <span className="doc-unsaved" title="尚未写回原文件">●</span>}
-        <button className="icon-btn doc-more-btn" aria-label={`更多操作：${doc.title}`} title="更多操作"
-          onClick={(event) => showMenu(event, docMenuItems(doc))}><Icon name="dots" size={15} /></button>
+        <button className={`icon-btn doc-more-btn${ctxMenu?.menuKey === `doc:${doc.id}` ? ' active' : ''}`} aria-label={`更多操作：${doc.title}`} aria-expanded={ctxMenu?.menuKey === `doc:${doc.id}`} title="更多操作"
+          onClick={(event) => showMenu(event, docMenuItems(doc), `doc:${doc.id}`)}><Icon name="dots" size={15} /></button>
       </div>
       {doc.id === activeId && treeOpen && !doc.filePath && headings.length > 0 && <div className="doc-heading-tree" ref={treeRef}>{headings.map((heading, i) => <div className="sidebar-heading-row" key={`${i}-${heading.text}`}><button title={heading.text}
         className={`doc-heading lv-${heading.level}${headingSel.has(i) ? ' selected' : ''}${i === activeHeadingIdx ? ' active' : ''}`}
@@ -219,11 +254,11 @@ export default function Sidebar({
       onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDragOverGroupId(group.id) }}
       onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDragOverGroupId(null) }}
       onDrop={(event) => dropInto(event, group.id)}>
-      <div className={`group-header${selectedGroup === group.id ? ' selected-folder' : ''}`}
+      <div className={`group-header${selectedGroup === group.id ? ' selected-folder' : ''}${ctxMenu?.menuKey === `folder:${group.id}` ? ' menu-open' : ''}`}
         onClick={() => { if (!isEditing) { setSelectedGroup(group.id); toggleGroup(group.id) } }}
         draggable={Boolean(group.id) && !isEditing}
         onDragStart={(event) => startDrag(event, 'text/tdocs-group', group.id, group.name)}
-        onContextMenu={(event) => { if (group.id) showMenu(event, folderMenu(group)) }}>
+        onContextMenu={(event) => { if (group.id) showMenu(event, folderMenu(group), `folder:${group.id}`) }}>
         <button className="folder-toggle" aria-label={`${isCollapsed ? '展开' : '折叠'}${group.name}`} aria-expanded={!isCollapsed}
           onClick={(event) => { event.stopPropagation(); setSelectedGroup(group.id); toggleGroup(group.id) }}>
           <span className={`group-caret${isCollapsed ? ' collapsed' : ''}`}><Icon name="chevronDown" size={12} /></span>
@@ -240,8 +275,8 @@ export default function Sidebar({
         <div className="group-actions">
           <button className="icon-btn" aria-label={`在${group.name}中新建文档`} title="在此文件夹新建文档"
             onClick={(event) => { event.stopPropagation(); createIn(group.id) }}><Icon name="plus" size={14} /></button>
-          <button className="icon-btn" aria-label={`文件夹操作：${group.name}`} title="文件夹操作"
-            onClick={(event) => showMenu(event, group.id ? folderMenu(group) : [{ label: '在 Finder 中打开文件夹', action: () => onRevealGroup(null) }])}><Icon name="dots" size={14} /></button>
+          <button className={`icon-btn${ctxMenu?.menuKey === `folder:${group.id}` ? ' active' : ''}`} aria-label={`文件夹操作：${group.name}`} aria-expanded={ctxMenu?.menuKey === `folder:${group.id}`} title="文件夹操作"
+            onClick={(event) => showMenu(event, group.id ? folderMenu(group) : [{ label: '在 Finder 中打开文件夹', action: () => onRevealGroup(null) }], `folder:${group.id}`)}><Icon name="dots" size={14} /></button>
         </div>
       </div>
       {!isCollapsed && <div className="group-docs">{children.length ? children.map(renderDoc) : <button className="group-empty" onClick={() => createIn(group.id)}>新建文档，或拖入文档</button>}</div>}
@@ -260,7 +295,18 @@ export default function Sidebar({
       </div>
     </div>
     <div className="library-toolbar"><span>{searching ? `搜索结果 · ${filtered.length}` : '我的文档'}</span>
-      <div><button className="icon-btn" title="打开文档文件夹" aria-label="打开文档文件夹" onClick={() => onRevealGroup(null)}><Icon name="folderOpen" size={15} /></button>
+      <div>
+        <button
+          className={`icon-btn${ctxMenu?.menuKey === 'sort' ? ' active' : ''}`}
+          title={`排序方式：${SORT_MODES.find((m) => m.id === sortBy)?.label || '按修改时间'}`}
+          aria-label="排序方式"
+          aria-expanded={ctxMenu?.menuKey === 'sort'}
+          onClick={(event) => showMenu(event, SORT_MODES.map((m) => ({
+            label: `${m.label}${sortBy === m.id ? ' ✓' : ''}`,
+            action: () => setSortBy(m.id),
+          })), 'sort')}
+        ><Icon name="sort" size={14} /></button>
+        <button className="icon-btn" title="打开文档文件夹" aria-label="打开文档文件夹" onClick={() => onRevealGroup(null)}><Icon name="folderOpen" size={15} /></button>
         <button className="icon-btn" title="新建文件夹" aria-label="新建文件夹" onClick={() => { setQuery(''); onAddGroup() }}><Icon name="plus" size={15} /></button>
         <button className={`icon-btn${allCollapsed ? ' all-collapsed' : ''}`} title={allCollapsed ? '展开全部' : '折叠全部'} aria-label={allCollapsed ? '展开全部' : '折叠全部'} onClick={() => setCollapsedGroups(allCollapsed ? new Set() : new Set(['', ...groups.map((group) => group.id)]))}><Icon name="chevronDown" size={15} /></button>
       </div>

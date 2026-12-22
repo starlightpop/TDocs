@@ -120,9 +120,55 @@ test('查找连续回车不误改正文、大纲单击不卡批量栏、链接�
     const tipClass = await page.locator('.topbar [data-tip]').first().getAttribute('class')
     assert.match(tipClass || '', /tip-bottom/)
 
-    // 9. 重启后记忆阅读滚动位置
+    // 9. 主题色彩同步：切到青野/霞光/暖米后，编辑纸张与按钮必须同步变色（不再是纯白）
+    for (const [themeName] of [['青野'], ['霞光'], ['暖米']]) {
+      await page.getByRole('button', { name: '设置', exact: true }).click()
+      await page.locator('.settings-nav').getByRole('button', { name: '外观', exact: true }).click()
+      await page.getByRole('button', { name: `${themeName}主题`, exact: true }).click()
+      await page.keyboard.press('Escape')
+      await expect.poll(() => page.evaluate(() => ({
+        pageBg: getComputedStyle(document.querySelector('.document-page')).backgroundColor,
+        newBtnBg: getComputedStyle(document.querySelector('.new-doc-button')).backgroundColor,
+        openBtnBg: getComputedStyle(document.querySelector('.open-file-button')).backgroundColor,
+        exportBtnBg: getComputedStyle(document.querySelector('.topbar-right .btn')).backgroundColor,
+      }))).toEqual({
+        pageBg: expect.not.stringMatching(/^rgb\(255,\s*255,\s*255\)$/),
+        newBtnBg: expect.not.stringMatching(/^rgb\(255,\s*255,\s*255\)$/),
+        openBtnBg: expect.not.stringMatching(/^rgb\(255,\s*255,\s*255\)$/),
+        exportBtnBg: expect.not.stringMatching(/^rgb\(255,\s*255,\s*255\)$/),
+      })
+    }
+
+    // 10. 三点菜单（...）开关与消失判定：点自身收起、点分隔线不误关、点导出/设置立刻收起
+    const moreBtn = page.locator('.doc-item.active .doc-more-btn')
+    await moreBtn.click()
+    await expect(page.locator('.context-menu')).toBeVisible()
+    await expect(page.locator('.doc-item.active')).toHaveClass(/menu-open/)
+    // 点击菜单分隔线不误关
+    await page.locator('.context-menu .menu-sep').first().click({ force: true })
+    await expect(page.locator('.context-menu')).toBeVisible()
+    // 再点一次同一个三点按钮直接收起
+    await moreBtn.click()
+    await expect(page.locator('.context-menu')).toHaveCount(0)
+    // 重新打开后点击顶栏“导出”（即便带 stopPropagation）也应立刻关掉三点菜单
+    await moreBtn.click()
+    await expect(page.locator('.context-menu')).toBeVisible()
+    await page.locator('.topbar-right .btn').click()
+    await expect(page.locator('.context-menu')).toHaveCount(0)
+    await page.keyboard.press('Escape')
+
+    // 11. 链接轻浮层、章节字数与专注模式（⇧⌘F）
+    await page.locator('.ProseMirror a[href="https://example.com"]').click()
+    await expect(page.locator('.link-popover')).toBeVisible()
+    await page.keyboard.press('Meta+Shift+f')
+    await expect(page.locator('.app')).toHaveAttribute('data-focus', 'true')
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.app')).not.toHaveAttribute('data-focus', 'true')
+
+    // 12. 切回长篇验证本章字数与重启后记忆阅读滚动位置
     await page.locator('[data-doc-id="ux-novel"]').click()
     await expect(page.locator('.ProseMirror h2')).toHaveCount(40)
+    await expect(page.locator('.statusbar-chapter')).toContainText('本章')
     await page.locator('.canvas').evaluate((el) => { el.scrollTop = 2400 })
     await page.waitForTimeout(950)
     await app.close()

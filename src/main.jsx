@@ -37,11 +37,15 @@ ReactDOM.createRoot(document.getElementById('root')).render(
   </React.StrictMode>,
 )
 
-// 悬停提示上下自适应：靠近顶部时改为在下方显示，避免被遮挡
+// 悬停提示上下自适应：靠近窗口顶部的按钮自动改为在下方显示，避免被裁切
 document.addEventListener('mouseover', (e) => {
   const el = e.target.closest?.('[data-tip]')
   if (!el) return
+  if (el.closest('.topbar, .toolbar, .find-replace')) {
+    el.classList.add('tip-bottom')
+    return
+  }
   const r = el.getBoundingClientRect()
-  if (r.top < 48) el.classList.add('tip-bottom')
+  if (r.top < 120) el.classList.add('tip-bottom')
   else el.classList.remove('tip-bottom')
 })
