@@ -64,17 +64,25 @@ export function looksLikeMarkdown(text) {
 
 /**
  * 剪贴板经常同时提供 text/plain 与 text/html。
- * 只要纯文本包含明确的块级 Markdown，就优先按 Markdown 解析；
- * 对行内 Markdown，仅在 HTML 没有真实富文本语义时优先解析，避免破坏网页复制格式。
+ * - TDocs 内部复制（带 data-tdocs-clipboard / data-pm-slice）绝不走 Markdown，保证内部样式 100% 无损；
+ * - 若 HTML 已包含真实的渲染后语义块（如 Word/网页/飞书的标题、列表、表格、引用、代码块），优先保留富文本，避免误把普通含 `1. ` 或 `- ` 的富文本降级成无样式 Markdown；
+ * - 若 HTML 只是无语义容器（如 VS Code/GitHub/网页源码里的 <div># 标题</div> 或 <span>**重点**</span>），则按 Markdown 解析。
  */
 export function shouldPreferMarkdownPaste(text, html = '') {
   const value = String(text || '')
   if (!looksLikeMarkdown(value)) return false
-  if (!html) return true
+  const rawHtml = String(html || '')
+  if (!rawHtml.trim()) return true
+  if (rawHtml.includes('data-tdocs-clipboard=') || rawHtml.includes('data-pm-slice=')) return false
+
+  // HTML 已经具备渲染后的块级富文本语义（如 Word / 网页 / 飞书 / 公众号）时，绝不粗暴丢弃富文本
+  const semanticBlockHtml = /<(?:h[1-6]|ul|ol|li|blockquote|table|thead|tbody|tr|td|th|img)\b/i
+  if (semanticBlockHtml.test(rawHtml)) return false
+
   if (hasBlockMarkdown(value)) return true
 
-  const semanticRichHtml = /<(?:h[1-6]|ul|ol|li|blockquote|pre|code|table|thead|tbody|tr|td|th|img|a|strong|b|em|i|del|s)\b/i
-  return !semanticRichHtml.test(String(html))
+  const semanticRichHtml = /<(?:h[1-6]|ul|ol|li|blockquote|pre|code|table|thead|tbody|tr|td|th|img|a|strong|b|em|i|del|s|u|mark)\b/i
+  return !semanticRichHtml.test(rawHtml)
 }
 
 /** Markdown 文本 → HTML 字符串。 */

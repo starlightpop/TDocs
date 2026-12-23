@@ -28,9 +28,20 @@ import TableHeader from '@tiptap/extension-table-header'
 import TableCell from '@tiptap/extension-table-cell'
 import TaskList from '@tiptap/extension-task-list'
 import TaskItem from '@tiptap/extension-task-item'
-import { DOMParser as PMDOMParser, DOMSerializer as PMDOMSerializer, Slice } from '@tiptap/pm/model'
-import { nodesToMd } from '../lib/exporter.js'
+import { DOMParser as PMDOMParser, Slice } from '@tiptap/pm/model'
 import { looksLikeMarkdown, renderMarkdown, shouldPreferMarkdownPaste } from '../lib/markdown.js'
+import {
+  TDOCS_INLINE_ATTR,
+  cleanPastedHtml,
+  isImageOnlyClipboard,
+  isInternalTdocsHtml,
+  isSingleHttpUrl,
+  normalizeTextChars,
+  parseHtmlToSlice,
+  preparePlainTextPaste,
+  serializeSliceForClipboard,
+  serializeSliceToPlainText,
+} from '../lib/clipboard.js'
 import { extractHeadings } from '../lib/headings.js'
 import { computeTextStats } from '../lib/textStats.js'
 import { imageFileToDataUrl } from '../lib/imageCompress.js'
@@ -44,13 +55,35 @@ import { isValidTriggerContext } from '../lib/slashCommands.js'
 import { CODE_LANGUAGES, getCodeLanguageLabel, getCodeCompletionCandidates, resolveCodeCompletion } from '../lib/codeLanguage.js'
 
 // 将 HTML 内容转换并插入到编辑器指定位置。
-// 插入后光标自动落到内容末尾之后（避开代码块等叶子块）——
-// 粘贴 Markdown 即使识别出代码块，光标也不困在代码块内。
-function insertHtmlContent(view, html, pos, preserveBlocks = false) {
-  const doc = new DOMParser().parseFromString(html, 'text/html')
+// - 空段落内粘贴结构块（标题/列表/表格/代码块等）时直接替换该空段落，绝不残留多余空行；
+// - 插入后光标自动落到内容末尾之后（避开代码块等叶子块），不困在代码块内。
+function insertHtmlContent(view, html, pos, options = {}) {
+  const opts = typeof options === 'boolean' ? { preserveBlocks: options } : (options || {})
+  const { preserveBlocks = false, forceInline = false } = opts
   const parser = PMDOMParser.fromSchema(view.state.schema)
-  const slice = preserveBlocks ? new Slice(parser.parse(doc.body).content, 0, 0) : parser.parseSlice(doc.body)
-  let tr = pos != null ? view.state.tr.insert(pos, slice.content) : view.state.tr.replaceSelection(slice)
+  const slice = parseHtmlToSlice(parser, html, { preserveBlocks, forceInline })
+  if (!slice || slice.content.size === 0) return false
+
+  const { $from, $to } = view.state.selection
+  const replaceEmptyParagraph = pos == null
+    && !forceInline
+    && $from.sameParent($to)
+    && $from.parent.type.name === 'paragraph'
+    && $from.parent.content.size === 0
+    && slice.content.childCount > 0
+    && slice.content.firstChild.isBlock
+    && (preserveBlocks || slice.openStart === 0)
+
+  let tr
+  if (pos != null) {
+    tr = view.state.tr.insert(pos, slice.content)
+  } else if (replaceEmptyParagraph) {
+    const blockSlice = slice.openStart === 0 && slice.openEnd === 0 ? slice : new Slice(slice.content, 0, 0)
+    tr = view.state.tr.replaceRange($from.before(), $from.after(), blockSlice)
+  } else {
+    tr = view.state.tr.replaceSelection(slice)
+  }
+
   const end = Math.min(tr.doc.content.size, pos != null ? pos + slice.content.size : tr.selection.to)
   let cursor = end
   const endRes = tr.doc.resolve(Math.max(0, Math.min(cursor, tr.doc.content.size)))
@@ -65,14 +98,15 @@ function insertHtmlContent(view, html, pos, preserveBlocks = false) {
     }
   }
   // bias=1 向后找最近的可落点：若末尾是代码块，光标落在其后的段落，而非代码块内
-  tr.setSelection(TextSelection.near(tr.doc.resolve(cursor), 1))
+  tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(cursor, tr.doc.content.size))), 1))
   view.dispatch(tr.scrollIntoView())
+  return true
 }
 
 // 将 Markdown 文本转换并插入
 function insertMarkdownText(view, text, pos) {
   const html = renderMarkdown(text)
-  insertHtmlContent(view, html, pos, /<(?:h[1-6]|ul|ol|blockquote|pre|table)\b/.test(html))
+  insertHtmlContent(view, html, pos, { preserveBlocks: /<(?:h[1-6]|ul|ol|blockquote|pre|table|hr)\b/i.test(html) })
 }
 
 // 插入图片文件：pos 为空时替换当前选区；异步压缩期间文档变化时按新文档长度夹取位置
@@ -90,82 +124,177 @@ function insertImageFile(view, file, pos) {
   }).catch((error) => console.warn('插入图片失败', error))
 }
 
-const escapeHtmlText = (s) =>
-  String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
+// 将来自系统剪贴板的 Data URL 转为压缩后的图片插入（纯本地 base64 解码，不依赖 fetch）
+async function insertImageDataUrl(view, dataUrl) {
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) return false
+  try {
+    const commaIdx = dataUrl.indexOf(',')
+    if (commaIdx < 0) return false
+    const header = dataUrl.slice(5, commaIdx)
+    const mimeMatch = /^image\/[\w+.-]+/.exec(header)
+    const mime = mimeMatch ? mimeMatch[0] : 'image/png'
+    const bin = atob(dataUrl.slice(commaIdx + 1))
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i)
+    const file = new File([bytes], 'clipboard-image.png', { type: mime })
+    const src = await imageFileToDataUrl(file)
+    if (view.isDestroyed) return false
+    const imageType = view.state.schema.nodes.image
+    if (!imageType) return false
+    view.dispatch(view.state.tr.replaceSelectionWith(imageType.create({ src, alt: '' })).scrollIntoView())
+    return true
+  } catch {
+    const imageType = view.state.schema.nodes.image
+    if (!imageType || view.isDestroyed) return false
+    view.dispatch(view.state.tr.replaceSelectionWith(imageType.create({ src: dataUrl, alt: '' })).scrollIntoView())
+    return true
+  }
+}
 
-// 粘贴内容统一判断链：Cmd+V（handlePaste 原生事件）与右键菜单共用同一套识别逻辑。
-// Markdown 优先 → 多行纯文本按段落 → 其余返回 false（由调用方决定原生处理或兜底插入）。
-function applyPasteData(view, { text = '', html = '' } = {}) {
+// 粘贴内容统一判断链：Cmd+V（handlePaste 原生事件）、⇧⌘V 纯文本粘贴与右键菜单共用同一套识别逻辑。
+// 优先级：代码块纯文本 → 显式纯文本模式 → 选区粘贴 URL 自动变超链接 → TDocs 内部无损粘贴 → 明确 Markdown → 外部富文本清洗 → 纯文本智能分段。
+function applyPasteData(view, { text = '', html = '', plainOnly = false } = {}) {
+  const { state } = view
+  const { $from, $to, empty } = state.selection
+  const inCode = $from.parent.type.name === 'codeBlock' || $to.parent.type.name === 'codeBlock'
+
+  // 1. 代码块内粘贴：始终按纯代码插入，绝不误触发 Markdown 标题或富文本样式
+  if (inCode) {
+    const plain = normalizeTextChars(text)
+    if (!plain) return false
+    view.dispatch(state.tr.insertText(plain).scrollIntoView())
+    return true
+  }
+
+  // 2. 显式无格式粘贴（⇧⌘V / 右键“粘贴为纯文本”）
+  if (plainOnly) {
+    const prepared = preparePlainTextPaste(text)
+    if (!prepared) return false
+    if (prepared.isInline) {
+      view.dispatch(state.tr.insertText(prepared.text).scrollIntoView())
+      return true
+    }
+    return insertHtmlContent(view, prepared.html, null, { preserveBlocks: false })
+  }
+
+  // 3. 选中文字直接粘贴纯 URL → 自动为选中文字添加超链接，不覆盖原文字
+  if (!empty && $from.sameParent($to) && isSingleHttpUrl(text) && !isInternalTdocsHtml(html)) {
+    const ed = view.dom.editor
+    if (ed) {
+      ed.chain().focus().extendMarkRange('link').setLink({ href: text.trim() }).run()
+      return true
+    }
+  }
+
+  // 4. TDocs 内部复制 → 粘回 TDocs：100% 无损保留字体、字号、颜色、对齐与行内/跨段边界
+  if (html && isInternalTdocsHtml(html)) {
+    const isInline = html.includes(`${TDOCS_INLINE_ATTR}="1"`)
+    const hasStructBlock = !isInline && (/<(?:h[1-6]|ul|ol|blockquote|pre|table|hr)\b/i.test(html) || /text-align\s*:/i.test(html))
+    if (insertHtmlContent(view, html, null, { preserveBlocks: hasStructBlock, forceInline: isInline })) {
+      return true
+    }
+  }
+
+  // 5. 明确的 Markdown 源码粘贴（不会误伤已渲染的 Word/网页/飞书富文本）
   if (text && shouldPreferMarkdownPaste(text, html)) {
     insertMarkdownText(view, text, null)
     return true
   }
-  if (!html && text?.includes('\n')) {
-    // 连续空行作为段落分隔（Google Docs / Markdown 复制习惯），
-    // 段落内单换行保留为 <br>，不再产生大量空段落
-    const paras = text
-      .replace(/\r/g, '')
-      .split(/\n{2,}/)
-      .map((block) => {
-        const clean = block.trim()
-        if (!clean) return null
-        const lines = clean.split('\n').map((l) => escapeHtmlText(l.trim()))
-        return `<p>${lines.join('<br>')}</p>`
-      })
-      .filter(Boolean)
-      .join('')
-    if (paras) {
-      insertHtmlContent(view, paras, null)
-      return true
-    }
-  }
-  // HTML 存在且非 markdown：清理空段落再插入，避免 Google Docs 等源的大量空行
+
+  // 6. 外部富文本 HTML（Word / WPS / 微信 / 公众号 / Google Docs / 网页 / 飞书）：
+  // 深度清洗假空行、暗色隐身黑字、白底块、Google Docs 假加粗和垃圾标签
   if (html) {
-    const cleaned = html
-      .replace(/<p>[ \t\n\r]*<\/p>/gi, '')
-      .replace(/<br>\s*<br>/gi, '<br>')
-    if (cleaned.trim()) {
-      insertHtmlContent(view, cleaned, null)
-      return true
+    const cleaned = cleanPastedHtml(html)
+    if (cleaned) {
+      const hasAnyBlock = /<(?:p|div|h[1-6]|ul|ol|li|blockquote|pre|table|hr)\b/i.test(cleaned)
+      const hasStructBlock = /<(?:h[1-6]|ul|ol|blockquote|pre|table|hr)\b/i.test(cleaned)
+      if (insertHtmlContent(view, cleaned, null, { preserveBlocks: hasStructBlock, forceInline: !hasAnyBlock })) {
+        return true
+      }
     }
   }
+
+  // 7. 纯文本智能分段：单行无缝插入句中；多行自然成独立段落，保留中文全角缩进、绝不焊成一堆 <br> 或多出空行
+  if (text) {
+    const prepared = preparePlainTextPaste(text)
+    if (!prepared) return false
+    if (prepared.isInline) {
+      view.dispatch(state.tr.insertText(prepared.text).scrollIntoView())
+      return true
+    }
+    return insertHtmlContent(view, prepared.html, null, { preserveBlocks: false })
+  }
+
   return false
 }
 
 const isMdFile = (file) => /\.(md|markdown|mdown)$/i.test(file?.name || '')
 
-// 选区 → 剪贴板：text/plain 用 Markdown 语法（#、-、**），text/html 保留富文本。
-// 这样从 TDocs 复制出去，粘贴到任意 Markdown 编辑器都能被识别。
-function copyAsMarkdown(view, event) {
-  try {
-    let slice = view.state.selection.content()
-    // PM state 选区可能与 DOM 选区未同步（如 ⌘A 全选后立即复制），用 DOM 选区兜底
-    if (!slice || slice.content.size === 0) {
-      const doc = view.dom.ownerDocument || document
-      const domSel = doc.getSelection()
-      if (domSel && !domSel.isCollapsed && domSel.rangeCount) {
-        const range = domSel.getRangeAt(0)
-        const from = view.posAtDOM(range.startContainer, range.startOffset)
-        const to = view.posAtDOM(range.endContainer, range.endOffset)
-        if (typeof from === 'number' && typeof to === 'number' && to > from) {
-          slice = view.state.doc.slice(from, to)
-        }
+// 提取编辑器当前选区并序列化为剪贴板荷载（默认干净模式：自然段落单换行无空行、行内选区不包 <p>）
+function buildSelectionClipboardPayload(view, { mode = 'rich' } = {}) {
+  let slice = view.state.selection.content()
+  const { $from, $to } = view.state.selection
+  // PM state 选区可能与 DOM 选区未同步（如 ⌘A 全选后立即复制），用 DOM 选区兜底
+  if (!slice || slice.content.size === 0) {
+    const doc = view.dom.ownerDocument || document
+    const domSel = doc.getSelection()
+    if (domSel && !domSel.isCollapsed && domSel.rangeCount) {
+      const range = domSel.getRangeAt(0)
+      const from = view.posAtDOM(range.startContainer, range.startOffset)
+      const to = view.posAtDOM(range.endContainer, range.endOffset)
+      if (typeof from === 'number' && typeof to === 'number' && to > from) {
+        slice = view.state.doc.slice(from, to)
       }
     }
-    if (!slice || slice.content.size === 0) return false
-    const fragment = PMDOMSerializer.fromSchema(view.state.schema).serializeFragment(slice.content)
-    const wrapper = document.createElement('div')
-    wrapper.append(fragment)
-    const html = wrapper.innerHTML
-    const md = nodesToMd(wrapper).replace(/\n{3,}/g, '\n\n').trim()
-    if (!html && !md) return false
-    event.clipboardData.setData('text/html', html)
-    event.clipboardData.setData('text/plain', md || html)
+  }
+  if (!slice || slice.content.size === 0) return null
+  const inCodeBlock = $from.sameParent($to) && $from.parent.type.name === 'codeBlock'
+  const isWholeSingleBlock = $from.sameParent($to)
+    && $from.parentOffset === 0
+    && $to.parentOffset === $to.parent.content.size
+  // 选中整行标题或带显式居中/右对齐的整段时保留该块标签，其余局部选区一律行内无 <p> 壳
+  const preserveSingleBlock = isWholeSingleBlock && (
+    $from.parent.type.name === 'heading'
+    || ($from.parent.type.name === 'paragraph' && Boolean($from.parent.attrs?.textAlign && $from.parent.attrs.textAlign !== 'left'))
+  )
+  return serializeSliceForClipboard(slice, view.state.schema, { mode, inCodeBlock, preserveSingleBlock })
+}
+
+// 写入事件剪贴板（handleCopy / handleCut）
+function copySelectionToEvent(view, event, options = {}) {
+  try {
+    const payload = buildSelectionClipboardPayload(view, options)
+    if (!payload) return false
+    if (payload.html) event.clipboardData.setData('text/html', payload.html)
+    event.clipboardData.setData('text/plain', payload.text)
     event.preventDefault()
     return true
   } catch {
     return false
   }
+}
+
+// 主动写入系统剪贴板（右键菜单 / ⇧⌘C 复制为 Markdown）
+async function writePayloadToClipboard(payload) {
+  if (!payload) return false
+  if (window.tdocs?.writeClipboard) {
+    const ok = await window.tdocs.writeClipboard(payload)
+    if (ok) return true
+  }
+  try {
+    if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write && payload.html) {
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/plain': new Blob([payload.text], { type: 'text/plain' }),
+        'text/html': new Blob([payload.html], { type: 'text/html' }),
+      })])
+      return true
+    }
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(payload.text)
+      return true
+    }
+  } catch { /* 兜底失败 */ }
+  return false
 }
 
 // ---------- 字号 + 字体：基于 TextStyle 扩展两个属性，避免重复注册同名 mark ----------
@@ -727,9 +856,30 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
         return false
       },
       handleKeyDown: (view, event) => {
+        if (event.isComposing) return false
+        const mod = event.metaKey || event.ctrlKey
+        // ⇧⌘V / ⇧⌥⌘V：无格式纯文本粘贴（直接从剪贴板读纯文本按自然段落插入）
+        if (mod && event.shiftKey && event.code === 'KeyV') {
+          event.preventDefault()
+          Promise.resolve(window.tdocs?.readClipboardText?.() ?? navigator.clipboard?.readText?.() ?? '')
+            .then((text) => {
+              if (!view.isDestroyed && text) applyPasteData(view, { text, html: '', plainOnly: true })
+            })
+            .catch(() => {})
+          return true
+        }
+        // ⇧⌘C：复制为 Markdown（不干扰默认 ⌘C 的无空行干净纯文本）
+        if (mod && event.shiftKey && !event.altKey && event.code === 'KeyC') {
+          if (view.state.selection.empty) return false
+          const payload = buildSelectionClipboardPayload(view, { mode: 'markdown' })
+          if (!payload) return false
+          event.preventDefault()
+          writePayloadToClipboard(payload)
+          return true
+        }
         // Option changes event.key on macOS; physical digit codes stay stable.
         const match = /^Digit([0-6])$/.exec(event.code)
-        if (!match || !(event.metaKey || event.ctrlKey) || !event.altKey || event.shiftKey || event.isComposing) return false
+        if (!match || !mod || !event.altKey || event.shiftKey) return false
         const level = Number(match[1])
         const ed = view.dom.editor
         if (!ed) return false
@@ -738,17 +888,20 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
         else ed.commands.setHeading({ level })
         return true
       },
-      // 复制/剪切：text/plain 换成 Markdown 语法（标题 #、列表 -、加粗 **），
-      // 粘贴到任意 Markdown 编辑器都能被识别；text/html 保持富文本不变。
-      handleCopy: (view, event) => {
-        if (view.state.selection.empty) return false
-        return copyAsMarkdown(view, event)
-      },
-      handleCut: (view, event) => {
-        if (view.state.selection.empty) return false
-        copyAsMarkdown(view, event)
-        view.dispatch(view.state.tr.deleteSelection().scrollIntoView())
-        return true
+      // 复制/剪切：必须在 handleDOMEvents 中注册，ProseMirror 才会触发；
+      // 同时覆盖 clipboardTextSerializer 兜底，彻底替换 TipTap 默认的 \n\n 双换行拼接。
+      clipboardTextSerializer: (slice) => serializeSliceToPlainText(slice),
+      handleDOMEvents: {
+        copy: (view, event) => {
+          if (view.state.selection.empty) return false
+          return copySelectionToEvent(view, event, { mode: 'rich' })
+        },
+        cut: (view, event) => {
+          if (view.state.selection.empty) return false
+          if (!copySelectionToEvent(view, event, { mode: 'rich' })) return false
+          view.dispatch(view.state.tr.deleteSelection().scrollIntoView())
+          return true
+        },
       },
       handleDrop: (view, event) => {
         const file = event.dataTransfer?.files?.[0]
@@ -776,8 +929,10 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
         return false
       },
       handlePaste: (view, event) => {
+        const dt = event.clipboardData
+        if (!dt) return false
         // 粘贴 .md 文件
-        const file = event.clipboardData?.files?.[0]
+        const file = dt.files?.[0]
         if (file && isMdFile(file)) {
           event.preventDefault()
           const reader = new FileReader()
@@ -785,11 +940,15 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
           reader.readAsText(file)
           return true
         }
-        // 截图等纯图片剪贴板：没有文字和 HTML 时作为图片插入
-        const text = event.clipboardData?.getData('text/plain')
-        const html = event.clipboardData?.getData('text/html')
-        const imageFile = [...(event.clipboardData?.files || [])].find((item) => item.type.startsWith('image/'))
-        if (imageFile && !text && !html) {
+        const text = dt.getData('text/plain') || ''
+        const html = dt.getData('text/html') || ''
+        // 截图或图片剪贴板（兼容 files 与 items，并兼容微信/浏览器同时附带 file:// 裂图 HTML 的场景）
+        let imageFile = [...(dt.files || [])].find((item) => item.type?.startsWith('image/'))
+        if (!imageFile && dt.items) {
+          const imgItem = [...dt.items].find((item) => item.kind === 'file' && item.type?.startsWith('image/'))
+          if (imgItem) imageFile = imgItem.getAsFile()
+        }
+        if (imageFile && isImageOnlyClipboard(text, html)) {
           event.preventDefault()
           insertImageFile(view, imageFile, null)
           return true
@@ -999,33 +1158,40 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
   const buildCtxItems = () => {
     if (!editor) return []
     const chain = () => editor.chain().focus()
-    const { $from, $to } = editor.state.selection
+    const { $from, $to, empty } = editor.state.selection
     const inCode = $from.parent.type.name === 'codeBlock' || $to.parent.type.name === 'codeBlock'
-    const pasteText = async () => {
+    const copyViaMenu = async (mode = 'rich') => {
+      const payload = buildSelectionClipboardPayload(editor.view, { mode })
+      if (!payload) return false
+      return writePayloadToClipboard(payload)
+    }
+    const cutViaMenu = async () => {
+      if (editor.state.selection.empty) return
+      const ok = await copyViaMenu('rich')
+      if (ok && !editor.isDestroyed) {
+        editor.view.dispatch(editor.state.tr.deleteSelection().scrollIntoView())
+      }
+    }
+    const pasteFromClipboard = async ({ plainOnly = false } = {}) => {
       try {
-        const text = await window.tdocs?.readClipboardText?.() ?? await navigator.clipboard.readText()
-        const html = await window.tdocs?.readClipboardHTML?.() ?? ''
-        if (!text && !html) return
+        const text = await (window.tdocs?.readClipboardText?.() ?? navigator.clipboard?.readText?.() ?? '')
+        const html = plainOnly ? '' : await (window.tdocs?.readClipboardHTML?.() ?? '')
         const { state, view } = editor
-        if (inCode) {
-          view.dispatch(state.tr.insertText(text).scrollIntoView())
-          return
-        }
-        if (applyPasteData(view, { text, html })) return
-        if (html) {
-          const frag = document.createRange().createContextualFragment(html)
-          const parsed = PMDOMParser.fromSchema(view.state.schema).parse(frag)
-          if (parsed && parsed.content.size > 0) {
-            view.dispatch(state.tr.replaceSelection(parsed).scrollIntoView())
+        if (!plainOnly && !inCode && isImageOnlyClipboard(text, html) && window.tdocs?.readClipboardImage) {
+          const imgDataUrl = await window.tdocs.readClipboardImage()
+          if (imgDataUrl) {
+            await insertImageDataUrl(view, imgDataUrl)
             return
           }
         }
-        if (text) view.dispatch(state.tr.insertText(text).scrollIntoView())
+        if (!text && !html) return
+        if (applyPasteData(view, { text, html, plainOnly })) return
+        if (text) view.dispatch(state.tr.insertText(normalizeTextChars(text)).scrollIntoView())
       } catch (e) {
         console.error('粘贴异常', e)
         try {
           const text = await window.tdocs?.readClipboardText?.() ?? ''
-          if (text) editor.view.dispatch(editor.state.tr.insertText(text).scrollIntoView())
+          if (text) editor.view.dispatch(editor.state.tr.insertText(normalizeTextChars(text)).scrollIntoView())
         } catch {}
       }
     }
@@ -1041,9 +1207,11 @@ export default function Editor({ doc, onChange, onDirty, flushHandleRef, onStats
       { label: '撤销', shortcut: '⌘Z', icon: <Icon name="undo" size={15} />, disabled: !editor.can().undo(), action: () => chain().undo().run() },
       { label: '重做', shortcut: '⌘⇧Z', icon: <Icon name="redo" size={15} />, disabled: !editor.can().redo(), action: () => chain().redo().run() },
       { sep: true },
-      { label: '剪切', shortcut: '⌘X', icon: <Icon name="edit" size={15} />, action: () => document.execCommand('cut') },
-      { label: '复制', shortcut: '⌘C', icon: <Icon name="doc" size={15} />, action: () => document.execCommand('copy') },
-      { label: '粘贴', shortcut: '⌘V', icon: <Icon name="paste" size={15} />, action: pasteText },
+      { label: '剪切', shortcut: '⌘X', icon: <Icon name="edit" size={15} />, disabled: empty, action: cutViaMenu },
+      { label: '复制', shortcut: '⌘C', icon: <Icon name="doc" size={15} />, disabled: empty, action: () => copyViaMenu('rich') },
+      ...(!inCode ? [{ label: '复制为 Markdown', shortcut: '⇧⌘C', icon: <Icon name="code" size={15} />, disabled: empty, action: () => copyViaMenu('markdown') }] : []),
+      { label: '粘贴', shortcut: '⌘V', icon: <Icon name="paste" size={15} />, action: () => pasteFromClipboard({ plainOnly: false }) },
+      ...(!inCode ? [{ label: '粘贴为纯文本', shortcut: '⇧⌘V', icon: <Icon name="paste" size={15} />, action: () => pasteFromClipboard({ plainOnly: true }) }] : []),
       { label: '全选', shortcut: '⌘A', icon: <Icon name="doc" size={15} />, action: selectAll },
     ]
     if (inCode) return base

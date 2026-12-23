@@ -36,6 +36,8 @@ contextBridge.exposeInMainWorld('tdocs', {
   runCode: (payload) => ipcRenderer.invoke('run-code', payload),
   readClipboardText: () => ipcRenderer.invoke('clipboard-read-text'),
   readClipboardHTML: () => ipcRenderer.invoke('clipboard-read-html'),
+  readClipboardImage: () => ipcRenderer.invoke('clipboard-read-image'),
+  writeClipboard: (payload) => ipcRenderer.invoke('clipboard-write', payload),
   // 自更新
   updateCheck: () => ipcRenderer.invoke('update-check'),
   updateDownload: () => ipcRenderer.invoke('update-download'),

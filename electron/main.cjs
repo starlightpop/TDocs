@@ -237,10 +237,39 @@ function registerIpc() {
   ipcMain.handle('run-code', async (_event, payload) => runCode(payload))
   ipcMain.handle('clipboard-read-text', () => clipboard.readText())
   ipcMain.handle('clipboard-read-html', async () => {
-    for (const item of await clipboard.read()) {
-      if (item.types.includes('text/html')) return (await item.getType('text/html')).text()
+    try {
+      if (typeof clipboard.read === 'function') {
+        for (const item of await clipboard.read()) {
+          if (item.types.includes('text/html')) return (await item.getType('text/html')).text()
+        }
+      }
+    } catch { /* 回退到同步 readHTML */ }
+    try {
+      return clipboard.readHTML() || ''
+    } catch {
+      return ''
     }
-    return ''
+  })
+  ipcMain.handle('clipboard-read-image', () => {
+    try {
+      const img = clipboard.readImage()
+      if (!img || img.isEmpty()) return ''
+      return img.toDataURL()
+    } catch {
+      return ''
+    }
+  })
+  ipcMain.handle('clipboard-write', (_event, payload = {}) => {
+    try {
+      const data = {}
+      if (typeof payload.text === 'string') data.text = payload.text
+      if (typeof payload.html === 'string' && payload.html) data.html = payload.html
+      if (Object.keys(data).length === 0) return false
+      clipboard.write(data)
+      return true
+    } catch {
+      return false
+    }
   })
   // 自更新：检查 / 下载 / 应用
   ipcMain.handle('update-check', async () => {

@@ -6,6 +6,7 @@ import { Icon } from './Icons.jsx'
 import { extractHeadingsFromHtml } from '../lib/headings.js'
 import { renderMarkdown, sanitizeImportedHtml } from '../lib/markdown.js'
 import { computeTextStats } from '../lib/textStats.js'
+import { serializeDomSelectionForClipboard } from '../lib/clipboard.js'
 
 const scrollPosBySplitDoc = new Map()
 
@@ -143,6 +144,13 @@ export default function SplitPane({
         <article
           ref={contentRef}
           className="page split-page editor-content"
+          onCopy={(event) => {
+            const payload = serializeDomSelectionForClipboard(window.getSelection())
+            if (!payload || (!payload.text && !payload.html)) return
+            if (payload.html) event.clipboardData.setData('text/html', payload.html)
+            event.clipboardData.setData('text/plain', payload.text)
+            event.preventDefault()
+          }}
           onClick={(event) => {
             const link = event.target.closest?.('a[href]')
             if (!link) return
