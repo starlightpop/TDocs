@@ -11,6 +11,29 @@ export function extractHeadings(editor) {
   return result
 }
 
+// 从非活动文档的 HTML 提取非空标题列表（使用惰性 DOMParser，供侧栏多文档展开与分屏跳章使用）
+export function extractHeadingsFromHtml(html = '') {
+  const raw = String(html || '')
+  if (!raw || !/<h[1-6]\b/i.test(raw)) return []
+  if (typeof DOMParser === 'undefined') {
+    const out = []
+    const re = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi
+    let m
+    while ((m = re.exec(raw))) {
+      const text = m[2].replace(/<[^>]+>/g, '').trim()
+      if (text) out.push({ level: Number(m[1]), text })
+    }
+    return out
+  }
+  const doc = new DOMParser().parseFromString(raw, 'text/html')
+  const out = []
+  for (const el of doc.body.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
+    const text = (el.textContent || '').trim()
+    if (text) out.push({ level: Number(el.tagName[1]) || 1, text })
+  }
+  return out
+}
+
 /** 大纲与跳转使用同一份非空标题列表，避免空标题导致位置错位。 */
 export function scrollToHeadingByIndex(editor, index) {
   const heading = extractHeadings(editor)[index]

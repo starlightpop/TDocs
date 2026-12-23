@@ -141,6 +141,8 @@ export default function SettingsDialog({
                     <div><span>查找与替换</span><kbd>⌘F</kbd></div>
                     <div><span>切换侧边栏</span><kbd>⌘\</kbd></div>
                     <div><span>专注写作模式</span><kbd>⇧⌘F</kbd></div>
+                    <div><span>左右分屏对照</span><kbd>⇧⌘\</kbd></div>
+                    <div><span>切换已开标签页</span><kbd>⌃Tab</kbd></div>
                     <div><span>设置标题 1–6 / 正文</span><kbd>⌘⌥1–6 / 0</kbd></div>
                     <div><span>打开设置</span><kbd>⌘,</kbd></div>
                   </div>

@@ -12,6 +12,8 @@ import FindReplace from './components/FindReplace.jsx'
 import VersionHistory from './components/VersionHistory.jsx'
 import QuickJump from './components/QuickJump.jsx'
 import LinkDialog from './components/LinkDialog.jsx'
+import TabBar from './components/TabBar.jsx'
+import SplitPane from './components/SplitPane.jsx'
 import { Icon } from './components/Icons.jsx'
 import {
   loadDocs, loadActiveId, saveActiveId, createDoc,
@@ -79,10 +81,19 @@ const WELCOME_HTML = `
 
 const WELCOME_SEED_KEY = 'inkdocs.welcomeSeed.0.2.0-document-preview'
 const VIEW_POS_KEY = 'tdocs.viewPos.v1'
+const OPEN_TABS_KEY = 'tdocs.openTabs.v1'
+const SPLIT_WIDTH_KEY = 'tdocs.split.widthPercent'
 const PAGE_WIDTH_KEY = 'tdocs.pref.pageWidth'
 const LINE_HEIGHT_KEY = 'tdocs.pref.lineHeight'
 const PAGE_WIDTH_MAP = { narrow: '720px', standard: '960px', wide: '1120px' }
 const LINE_HEIGHT_MAP = { compact: '1.65', standard: '1.8', relaxed: '2.05' }
+
+function loadOpenTabIds() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(OPEN_TABS_KEY) || '[]')
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : []
+  } catch { return [] }
+}
 
 function loadViewPositions() {
   try {
@@ -274,6 +285,14 @@ export default function App() {
   const [showVersionHistory, setShowVersionHistory] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [focusMode, setFocusMode] = useState(false)
+  const [openTabIds, setOpenTabIds] = useState(loadOpenTabIds)
+  const [splitDocId, setSplitDocId] = useState(null)
+  const [splitWidth, setSplitWidth] = useState(() => {
+    const saved = Number(localStorage.getItem(SPLIT_WIDTH_KEY))
+    return Number.isFinite(saved) && saved >= 28 && saved <= 66 ? saved : 44
+  })
+  useEffect(() => { localStorage.setItem(SPLIT_WIDTH_KEY, String(splitWidth)) }, [splitWidth])
+  const pendingJumpHeadingRef = useRef(null) // { docId, index }
   const exportMenuRef = useRef(null)
   const [editor, setEditor] = useState(null)
   const editorRef = useRef(null)
@@ -465,6 +484,34 @@ export default function App() {
   }, [persist, docs])
 
   const activeDoc = useMemo(() => docs.find((d) => d.id === activeId) || null, [docs, activeId])
+  const splitDoc = useMemo(() => (splitDocId ? docs.find((d) => d.id === splitDocId) || null : null), [docs, splitDocId])
+
+  // 维护已打开标签页列表：自动同步当前活动文档、清理已删文档并持久化
+  useEffect(() => {
+    if (!storageReady) return
+    const validSet = new Set(docs.map((d) => d.id))
+    setOpenTabIds((prev) => {
+      const next = prev.filter((id) => validSet.has(id))
+      if (activeId && validSet.has(activeId) && !next.includes(activeId)) {
+        next.push(activeId)
+      }
+      if (next.length === prev.length && next.every((id, i) => id === prev[i])) return prev
+      return next
+    })
+    if (splitDocId && !validSet.has(splitDocId)) setSplitDocId(null)
+  }, [storageReady, docs, activeId, splitDocId])
+
+  useEffect(() => {
+    if (!storageReady) return
+    try { localStorage.setItem(OPEN_TABS_KEY, JSON.stringify(openTabIds)) } catch { /* ignore */ }
+  }, [storageReady, openTabIds])
+
+  const openTabs = useMemo(() => {
+    const byId = new Map(docs.map((d) => [d.id, d]))
+    const list = openTabIds.map((id) => byId.get(id)).filter(Boolean)
+    if (activeDoc && !list.some((d) => d.id === activeDoc.id)) list.push(activeDoc)
+    return list
+  }, [docs, openTabIds, activeDoc])
 
   // 顶栏标题受控草稿：保护中文输入法与清空重输，停顿 350ms 或失焦/回车/切换前再写入磁盘
   const [titleDraft, setTitleDraft] = useState('')
@@ -751,6 +798,22 @@ export default function App() {
         setFocusMode((v) => !v)
         return
       }
+      if (mod && !event.altKey && event.shiftKey && key === '\\') {
+        event.preventDefault()
+        handleToggleSplitRef.current?.()
+        return
+      }
+      if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Tab') {
+        if (openTabsRef.current.length > 1) {
+          event.preventDefault()
+          const list = openTabsRef.current
+          const curIdx = list.findIndex((d) => d.id === activeIdRef.current)
+          const delta = event.shiftKey ? -1 : 1
+          const nextDoc = list[(curIdx + delta + list.length) % list.length]
+          if (nextDoc) selectDocRef.current?.(nextDoc.id)
+          return
+        }
+      }
       if (mod && !event.altKey && !event.shiftKey) {
         if (key === 'f') {
           event.preventDefault()
@@ -884,6 +947,81 @@ export default function App() {
     // 刷新“最近修改的快照”面板（如果用户手动重新检查）
     lastRecoveryVersionRef.current += 1
   }
+
+  // 从侧栏其他已展开文档直接点击某个章节：切换到该文档并自动定位到目标章节
+  const handleSelectAndJumpHeading = (docId, headingIndex) => {
+    if (docId === activeId) {
+      jumpToHeading(headingIndex)
+      return
+    }
+    pendingJumpHeadingRef.current = { docId, index: headingIndex }
+    handleSelect(docId)
+  }
+
+  const handleCloseTab = (id) => {
+    const list = openTabs.map((d) => d.id)
+    if (list.length <= 1) return
+    const idx = list.indexOf(id)
+    const remaining = list.filter((item) => item !== id)
+    setOpenTabIds(remaining)
+    if (id === activeId) {
+      const nextId = remaining[Math.min(idx, remaining.length - 1)] || remaining[0]
+      if (nextId) handleSelect(nextId)
+    }
+  }
+
+  const handleCloseOtherTabs = (keepId) => {
+    setOpenTabIds([keepId])
+    if (keepId !== activeId) handleSelect(keepId)
+  }
+
+  const handleReorderTabs = (sourceId, targetId) => {
+    setOpenTabIds((prev) => {
+      const list = prev.length ? [...prev] : openTabs.map((d) => d.id)
+      const from = list.indexOf(sourceId)
+      const to = list.indexOf(targetId)
+      if (from < 0 || to < 0 || from === to) return prev
+      const [moved] = list.splice(from, 1)
+      list.splice(to, 0, moved)
+      return list
+    })
+  }
+
+  const handleOpenInSplit = (docId) => {
+    if (!docId) return
+    setShowOutline(false)
+    setShowVersionHistory(false)
+    setFocusMode(false)
+    setSplitDocId(docId)
+  }
+
+  const handleToggleSplit = () => {
+    if (splitDocId) {
+      setSplitDocId(null)
+      return
+    }
+    // 优先对照另一个已打开标签页；其次选另一篇非欢迎文档；若仅一篇则对照当前文档不同章节
+    const candidate = openTabs.find((d) => d.id !== activeId)
+      || docsRef.current.find((d) => d.id !== activeId && !d.isWelcome)
+      || docsRef.current.find((d) => d.id !== activeId)
+      || activeDoc
+    if (candidate) handleOpenInSplit(candidate.id)
+  }
+
+  const handleSwapSplit = () => {
+    if (!splitDocId || !activeId || splitDocId === activeId) return
+    const nextMain = splitDocId
+    const nextSplit = activeId
+    handleSelect(nextMain)
+    setSplitDocId(nextSplit)
+  }
+
+  const openTabsRef = useRef(openTabs)
+  openTabsRef.current = openTabs
+  const selectDocRef = useRef(handleSelect)
+  selectDocRef.current = handleSelect
+  const handleToggleSplitRef = useRef(handleToggleSplit)
+  handleToggleSplitRef.current = handleToggleSplit
 
   const handleContentChange = useCallback(
     (html, docId) => {
@@ -1445,6 +1583,23 @@ export default function App() {
     handleOutlineJump(i)
   }
 
+  // 跨文档点击侧栏章节时，待新文档编辑器就绪后自动定位到目标章节
+  useEffect(() => {
+    const pending = pendingJumpHeadingRef.current
+    if (!pending || !editor || editor.isDestroyed || activeId !== pending.docId || !headings.length) return undefined
+    const targetIdx = Math.min(pending.index, headings.length - 1)
+    pendingJumpHeadingRef.current = null
+    const raf = requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (!editor.isDestroyed) {
+          scrollToHeadingByIndex(editor, targetIdx)
+          handleOutlineJump(targetIdx)
+        }
+      })
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [editor, activeId, headings.length])
+
   // 光标驱动：选区变化时高亮光标前最近标题（侧边栏/大纲的当前章节）
   useEffect(() => {
     if (!editor) return undefined
@@ -1621,7 +1776,7 @@ export default function App() {
             className={`icon-btn tip-bottom${showVersionHistory ? ' active' : ''}`}
             aria-label="版本历史"
             data-tip="版本历史"
-            onClick={() => { setShowOutline(false); setShowVersionHistory((value) => !value) }}
+            onClick={() => { setShowOutline(false); setSplitDocId(null); setShowVersionHistory((value) => !value) }}
           >
             <Icon name="history" />
           </button>}
@@ -1686,6 +1841,7 @@ export default function App() {
           docs={docs}
           groups={groups}
           activeId={activeId}
+          splitDocId={splitDoc?.id || null}
           collapsed={sidebarCollapsed || focusMode}
           headings={headings}
           editor={editor}
@@ -1697,6 +1853,9 @@ export default function App() {
           onRenameGroup={handleRenameGroup}
           onDeleteGroup={handleDeleteGroup}
           onJumpHeading={jumpToHeading}
+          onSelectAndJumpHeading={handleSelectAndJumpHeading}
+          onOpenInSplit={handleOpenInSplit}
+          onToggleActiveTree={setTreeOpen}
           activeHeadingIdx={activeHeadingIdx}
           treeOpen={treeOpen}
           editingGroupId={editingGroupId}
@@ -1725,6 +1884,19 @@ export default function App() {
         >
           {activeDoc ? (
             <div className="main-col">
+              <TabBar
+                tabs={openTabs}
+                activeId={activeId}
+                splitDocId={splitDoc?.id || null}
+                onSelect={(id) => { if (id !== activeId) handleSelect(id) }}
+                onCloseTab={handleCloseTab}
+                onCloseOthers={handleCloseOtherTabs}
+                onReorderTabs={handleReorderTabs}
+                onCreate={() => handleCreate()}
+                onToggleSplit={handleToggleSplit}
+                onOpenInSplit={handleOpenInSplit}
+                onRevealFile={handleRevealFile}
+              />
               {activeDoc.filePath ? (
                 <MarkdownFileEditor key={activeDoc.id} doc={activeDoc} onChange={handleMarkdownChange}
                   onSave={() => handleSaveFile()} onSaveAs={() => handleSaveFile(true)}
@@ -1751,8 +1923,8 @@ export default function App() {
                 onStats={setStats}
                 onHeadings={setHeadings}
                 onReady={(ed) => { editorRef.current = ed; setEditor(ed) }}
-                initialViewPos={viewPosByDoc.current[activeDoc.id]?.pos ?? null}
-                initialScrollTop={viewPosByDoc.current[activeDoc.id]?.scrollTop ?? null}
+                initialViewPos={pendingJumpHeadingRef.current?.docId === activeDoc.id ? null : (viewPosByDoc.current[activeDoc.id]?.pos ?? null)}
+                initialScrollTop={pendingJumpHeadingRef.current?.docId === activeDoc.id ? null : (viewPosByDoc.current[activeDoc.id]?.scrollTop ?? null)}
                 onAi={openAi}
                 onMultiAi={openMultiAi}
                 onSelection={setSelectedChars}
@@ -1836,11 +2008,11 @@ export default function App() {
                   </button>
                   <button
                     className={`statusbar-link${showOutline && !focusMode ? ' active' : ''}`}
-                    onClick={() => { setFocusMode(false); setShowVersionHistory(false); setShowOutline(!showOutline) }}
+                    onClick={() => { setFocusMode(false); setShowVersionHistory(false); setSplitDocId(null); setShowOutline(!showOutline) }}
                   >
                     大纲 {headings.length ? `(${headings.length})` : ''}
                   </button>
-                  <button className="statusbar-link" onClick={() => handleRevealFile()}
+                  <button className="statusbar-link statusbar-file-meta" onClick={() => handleRevealFile()}
                     title={activeDoc.libraryPath || '打开文档文件夹'}>{activeDoc.isWelcome ? '文档文件夹' : '自动保存 · Markdown 文件'}</button>
                 </div>
               </div>
@@ -1884,6 +2056,42 @@ export default function App() {
               onJump={handleOutlineJump}
               onClose={() => setShowOutline(false)}
             />
+          )}
+          {splitDoc && !focusMode && (
+            <>
+              <div
+                className="split-resizer"
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="调整左右分屏宽度"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowLeft') { e.preventDefault(); setSplitWidth((w) => Math.min(66, w + 3)) }
+                  if (e.key === 'ArrowRight') { e.preventDefault(); setSplitWidth((w) => Math.max(28, w - 3)) }
+                }}
+                onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+                onPointerMove={(e) => {
+                  if (!e.currentTarget.hasPointerCapture(e.pointerId) || !mainRef.current) return
+                  const rect = mainRef.current.getBoundingClientRect()
+                  if (rect.width <= 0) return
+                  const rightPercent = ((rect.right - e.clientX) / rect.width) * 100
+                  setSplitWidth(Math.round(Math.max(28, Math.min(66, rightPercent))))
+                }}
+                onPointerUp={(e) => {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId)
+                }}
+              />
+              <SplitPane
+                doc={splitDoc}
+                docs={docs}
+                groups={groups}
+                activeId={activeId}
+                widthPercent={splitWidth}
+                onSelectDoc={(id) => setSplitDocId(id)}
+                onSwap={handleSwapSplit}
+                onClose={() => setSplitDocId(null)}
+              />
+            </>
           )}
         </main>
       </div>

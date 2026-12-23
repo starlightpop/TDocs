@@ -3,8 +3,10 @@ import ChapterCopyButton from './ChapterCopyButton.jsx'
 import { Icon } from './Icons.jsx'
 import ContextMenu from './ContextMenu.jsx'
 import { formatTime, stripHtml } from '../lib/storage.js'
+import { extractHeadingsFromHtml } from '../lib/headings.js'
 
 const COLLAPSED_KEY = 'tdocs.sidebar.collapsedFolders'
+const EXPANDED_DOCS_KEY = 'tdocs.sidebar.expandedDocs'
 const SORT_KEY = 'tdocs.sidebar.sortBy'
 const SORT_MODES = [
   { id: 'updated', label: '按修改时间' },
@@ -13,6 +15,9 @@ const SORT_MODES = [
 ]
 function readCollapsed() {
   try { return new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]')) } catch { return new Set() }
+}
+function readExpandedDocs() {
+  try { return new Set(JSON.parse(localStorage.getItem(EXPANDED_DOCS_KEY) || '[]')) } catch { return new Set() }
 }
 function readSort() {
   const v = localStorage.getItem(SORT_KEY)
@@ -31,10 +36,23 @@ function cachedPlainTextLower(doc) {
   return lower
 }
 
+// 缓存非活动文档的章节标题列表：支持同文件夹内同时展开多篇文档目录，且几乎零开销
+const docHeadingsCache = new Map()
+function cachedDocHeadings(doc) {
+  if (!doc || doc.filePath) return []
+  const html = doc.content || ''
+  const hit = docHeadingsCache.get(doc.id)
+  if (hit && hit.html === html) return hit.headings
+  const list = extractHeadingsFromHtml(html)
+  docHeadingsCache.set(doc.id, { html, headings: list })
+  return list
+}
+
 export default function Sidebar({
-  docs, groups, activeId, collapsed, headings = [], editor, onSelect, onCreate, onDelete,
+  docs, groups, activeId, splitDocId = null, collapsed, headings = [], editor, onSelect, onCreate, onDelete,
   onMoveDoc, onAddGroup, onRenameGroup, onDeleteGroup, onRevealGroup,
-  onJumpHeading, activeHeadingIdx = -1, treeOpen = true, editingGroupId, onCommitGroupName,
+  onJumpHeading, onSelectAndJumpHeading, onOpenInSplit, onToggleActiveTree,
+  activeHeadingIdx = -1, treeOpen = true, editingGroupId, onCommitGroupName,
   onRenameDoc, onSetHeadingLevel, onReorderGroups, onOpenFiles, onTogglePin,
   onToggleGroupPin, onRevealFile, onSaveFileAs,
 }) {
@@ -42,6 +60,7 @@ export default function Sidebar({
   const [sortBy, setSortBy] = useState(readSort)
   const [ctxMenu, setCtxMenu] = useState(null)
   const [collapsedGroups, setCollapsedGroups] = useState(readCollapsed)
+  const [pinnedExpandedDocs, setPinnedExpandedDocs] = useState(readExpandedDocs)
   const [selectedGroup, setSelectedGroup] = useState('')
   const [editName, setEditName] = useState('')
   const [headingSel, setHeadingSel] = useState(() => new Set())
@@ -59,6 +78,7 @@ export default function Sidebar({
   const filtered = useMemo(() => {
     const liveIds = new Set(docs.map((d) => d.id))
     for (const id of plainTextCache.keys()) if (!liveIds.has(id)) plainTextCache.delete(id)
+    for (const id of docHeadingsCache.keys()) if (!liveIds.has(id)) docHeadingsCache.delete(id)
     const q = query.trim().toLocaleLowerCase()
     const compare = (a, b) => {
       const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
@@ -109,8 +129,35 @@ export default function Sidebar({
     return () => cancelAnimationFrame(frame)
   }, [activeId, Boolean(activeDoc), activeDoc?.group, searching])
   useEffect(() => { localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsedGroups])) }, [collapsedGroups])
+  useEffect(() => { localStorage.setItem(EXPANDED_DOCS_KEY, JSON.stringify([...pinnedExpandedDocs])) }, [pinnedExpandedDocs])
   useEffect(() => { localStorage.setItem('tdocs.sidebar.width', String(width)) }, [width])
   useEffect(() => { localStorage.setItem(SORT_KEY, sortBy) }, [sortBy])
+
+  const isDocExpanded = (doc) => {
+    if (doc.filePath) return false
+    return (doc.id === activeId && treeOpen) || pinnedExpandedDocs.has(doc.id)
+  }
+
+  // 独立展开/收起某篇文档的章节目录：支持同一文件夹内同时展开多篇文档，且不切走当前编辑区
+  const toggleDocTree = (doc) => {
+    const currentlyOpen = isDocExpanded(doc)
+    if (currentlyOpen) {
+      setPinnedExpandedDocs((prev) => {
+        if (!prev.has(doc.id)) return prev
+        const next = new Set(prev)
+        next.delete(doc.id)
+        return next
+      })
+      if (doc.id === activeId && treeOpen) onToggleActiveTree?.(false)
+    } else {
+      setPinnedExpandedDocs((prev) => {
+        const next = new Set(prev)
+        next.add(doc.id)
+        return next
+      })
+      if (doc.id === activeId && !treeOpen) onToggleActiveTree?.(true)
+    }
+  }
 
   const toggleGroup = (id) => setCollapsedGroups((previous) => {
     const next = new Set(previous)
@@ -162,6 +209,7 @@ export default function Sidebar({
   }
   const docMenuItems = (doc) => [
     { label: '打开', icon: <Icon name="doc" size={15} />, action: () => onSelect(doc.id) },
+    { label: '在右侧分屏对照', icon: <Icon name="split" size={15} />, action: () => onOpenInSplit?.(doc.id) },
     ...(!doc.filePath ? [{ label: '重命名', icon: <Icon name="edit" size={15} />, action: () => renameDoc(doc) }] : []),
     { label: doc.pinned ? '取消置顶' : '置顶', icon: <Icon name="pin" size={15} />, action: () => onTogglePin?.(doc) },
     { label: doc.isWelcome ? '打开文档文件夹' : '在 Finder 中显示', icon: <Icon name="folderOpen" size={15} />, action: () => onRevealFile?.(doc) },
@@ -205,12 +253,33 @@ export default function Sidebar({
     event.dataTransfer.setDragImage(ghost, 12, 12)
     setTimeout(() => ghost.remove(), 0)
   }
-  const renderDoc = (doc) => (
+  const renderDoc = (doc) => {
+    const isActive = doc.id === activeId
+    const docHeadings = isActive ? headings : cachedDocHeadings(doc)
+    const hasHeadings = !doc.filePath && docHeadings.length > 0
+    const expanded = hasHeadings && isDocExpanded(doc)
+    const isInSplit = Boolean(splitDocId && splitDocId === doc.id)
+    return (
     <div key={doc.id} className="doc-item-wrap">
-      <div className={`doc-item${doc.id === activeId ? ' active' : ''}${ctxMenu?.menuKey === `doc:${doc.id}` ? ' menu-open' : ''}`} data-doc-id={doc.id}
+      <div className={`doc-item${isActive ? ' active' : ''}${ctxMenu?.menuKey === `doc:${doc.id}` ? ' menu-open' : ''}`} data-doc-id={doc.id}
         title={`${doc.title}\n${doc.filePath || doc.libraryPath || groupName(doc.group)}\n${formatTime(doc.updatedAt)}`}
-        tabIndex={0} aria-current={doc.id === activeId ? 'page' : undefined}
-        onClick={() => { if (editingDocId !== doc.id) onSelect(doc.id) }}
+        tabIndex={0} aria-current={isActive ? 'page' : undefined}
+        onClick={() => {
+          if (editingDocId === doc.id) return
+          if (isActive && expanded) {
+            setPinnedExpandedDocs((prev) => {
+              if (!prev.has(doc.id)) return prev
+              const next = new Set(prev); next.delete(doc.id); return next
+            })
+            onToggleActiveTree?.(false)
+            return
+          }
+          if (isActive && !expanded) {
+            onToggleActiveTree?.(true)
+            return
+          }
+          onSelect(doc.id)
+        }}
         onDoubleClick={() => { if (!doc.filePath) renameDoc(doc, true) }}
         onKeyDown={(event) => {
           if (event.target.tagName === 'INPUT' || event.target.tagName === 'BUTTON') return
@@ -220,7 +289,20 @@ export default function Sidebar({
         draggable={!doc.filePath && !doc.isWelcome && editingDocId !== doc.id}
         onDragStart={(event) => startDrag(event, 'text/tdocs-doc', doc.id, doc.title)}
         onContextMenu={(event) => showMenu(event, docMenuItems(doc), `doc:${doc.id}`)}>
-        <Icon name={doc.filePath ? 'link' : 'doc'} size={15} />
+        {hasHeadings ? (
+          <button
+            type="button"
+            className={`doc-tree-toggle${expanded ? ' expanded' : ''}`}
+            aria-label={`${expanded ? '收起' : '展开'}目录：${doc.title}`}
+            aria-expanded={expanded}
+            title={expanded ? '收起章节目录' : '展开章节目录（可同时展开多篇）'}
+            onClick={(event) => { event.stopPropagation(); toggleDocTree(doc) }}
+          >
+            <Icon name="chevronRight" size={12} />
+          </button>
+        ) : (
+          <Icon name={doc.filePath ? 'link' : 'doc'} size={15} />
+        )}
         {editingDocId === doc.id ? <input className="doc-title-input doc-rename-input" autoFocus value={docEditName}
           onChange={(event) => setDocEditName(event.target.value)} onClick={(event) => event.stopPropagation()}
           onKeyDown={(event) => {
@@ -231,21 +313,28 @@ export default function Sidebar({
           <div className="doc-row-text"><div className="doc-item-title"><span>{doc.title || '无标题文档'}</span></div>
             {searching && <span className="doc-result-location">{doc.filePath ? '外部文件' : groupName(doc.group)}</span>}
           </div>}
+        {isInSplit && <span className="doc-split-badge" title="正在右侧分屏对照中">对照</span>}
         {doc.pinned && <span className="doc-pin" title="置顶"><Icon name="pin" size={11} /></span>}
         {doc.filePath && doc.markdown !== doc.savedMarkdown && <span className="doc-unsaved" title="尚未写回原文件">●</span>}
         <button className={`icon-btn doc-more-btn${ctxMenu?.menuKey === `doc:${doc.id}` ? ' active' : ''}`} aria-label={`更多操作：${doc.title}`} aria-expanded={ctxMenu?.menuKey === `doc:${doc.id}`} title="更多操作"
           onClick={(event) => showMenu(event, docMenuItems(doc), `doc:${doc.id}`)}><Icon name="dots" size={15} /></button>
       </div>
-      {doc.id === activeId && treeOpen && !doc.filePath && headings.length > 0 && <div className="doc-heading-tree" ref={treeRef}>{headings.map((heading, i) => <div className="sidebar-heading-row" key={`${i}-${heading.text}`}><button title={heading.text}
-        className={`doc-heading lv-${heading.level}${headingSel.has(i) ? ' selected' : ''}${i === activeHeadingIdx ? ' active' : ''}`}
+      {expanded && <div className="doc-heading-tree" ref={isActive ? treeRef : undefined}>{docHeadings.map((heading, i) => <div className="sidebar-heading-row" key={`${doc.id}-${i}-${heading.text}`}><button title={heading.text}
+        className={`doc-heading lv-${heading.level}${isActive && headingSel.has(i) ? ' selected' : ''}${isActive && i === activeHeadingIdx ? ' active' : ''}`}
         onClick={(event) => {
-          if (event.metaKey || event.ctrlKey) setHeadingSel((previous) => { const next = new Set(previous); next.has(i) ? next.delete(i) : next.add(i); return next })
-          else onJumpHeading?.(i)
-        }}>{heading.text}</button><ChapterCopyButton editor={editor} index={i} title={heading.text} onCopied={() => onJumpHeading?.(i)} /></div>)}
-        {headingSel.size > 0 && <div className="doc-heading-actions"><span>已选 {headingSel.size}</span>{[1, 2, 3, null].map((level) => <button key={level || 'text'} className="icon-btn" title={level ? `标题 ${level}` : '转正文'} onClick={() => { onSetHeadingLevel?.([...headingSel], level); setHeadingSel(new Set()) }}>{level ? `H${level}` : 'T'}</button>)}</div>}
+          if (isActive && (event.metaKey || event.ctrlKey)) {
+            setHeadingSel((previous) => { const next = new Set(previous); next.has(i) ? next.delete(i) : next.add(i); return next })
+          } else if (isActive) {
+            onJumpHeading?.(i)
+          } else {
+            onSelectAndJumpHeading?.(doc.id, i)
+          }
+        }}>{heading.text}</button>{isActive && <ChapterCopyButton editor={editor} index={i} title={heading.text} onCopied={() => onJumpHeading?.(i)} />}</div>)}
+        {isActive && headingSel.size > 0 && <div className="doc-heading-actions"><span>已选 {headingSel.size}</span>{[1, 2, 3, null].map((level) => <button key={level || 'text'} className="icon-btn" title={level ? `标题 ${level}` : '转正文'} onClick={() => { onSetHeadingLevel?.([...headingSel], level); setHeadingSel(new Set()) }}>{level ? `H${level}` : 'T'}</button>)}</div>}
       </div>}
     </div>
-  )
+    )
+  }
   const renderFolder = (group) => {
     const children = filtered.filter((doc) => !doc.filePath && (group.id ? doc.group === group.id : !groups.some((g) => g.id === doc.group)))
     const isCollapsed = collapsedGroups.has(group.id)

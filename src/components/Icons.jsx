@@ -159,6 +159,15 @@ export const Icons = {
   externalLink: (
     <svg viewBox="0 0 24 24" {...p}><path d="M14 5h5v5M10 14 19 5M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5" /></svg>
   ),
+  split: (
+    <svg viewBox="0 0 24 24" {...p}><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" /></svg>
+  ),
+  swap: (
+    <svg viewBox="0 0 24 24" {...p}><path d="m7 8-4 4 4 4M3 12h18m-4-4 4 4-4 4" /></svg>
+  ),
+  chevronRight: (
+    <svg viewBox="0 0 24 24" {...p}><path d="m9 6 6 6-6 6" /></svg>
+  ),
 }
 
 export function Icon({ name, size = 18, style }) {
