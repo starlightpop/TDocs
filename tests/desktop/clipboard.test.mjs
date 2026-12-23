@@ -163,6 +163,37 @@ test('复制粘贴全链路：无多余空行、行内不断行、内部保真�
     assert.ok(!/background-color:\s*rgb\(255,\s*255,\s*255\)|#ffffff|#f8f9fa/i.test(cleanedResult.html), '外部白底/浅灰容器背景色必须移除')
     assert.match(cleanedResult.html, /rgb\(220,\s*38,\s*38\)/, '有语义的红色强调文字应保留')
 
+    // 5.5 AI 网页粘贴专项：
+    // (a) text/plain 含 # 标题而外部 HTML 夹带 data-pm-slice / img 且不含 <h1> → 仍按 Markdown 正确识别为标题
+    await editor.evaluate((el) => {
+      el.editor.commands.setContent('<p></p>', true)
+      el.editor.commands.setTextSelection(1)
+    })
+    await dispatchPaste({
+      text: '# 我给我妈借了个女儿\n\n我在阴间当了十年差。\n\n# 1\n\n贺小满低下脑袋。',
+      html: '<div data-pm-slice="1 1 []"><img src="https://example.com/a.png" width="1" height="1"><p>我给我妈借了个女儿</p><p>我在阴间当了十年差。</p><p>1</p><p>贺小满低下脑袋。</p></div>',
+    })
+    const aiMdHeadings = await editor.evaluate((el) =>
+      Array.from(el.querySelectorAll('h1')).map((node) => node.textContent),
+    )
+    assert.deepEqual(aiMdHeadings, ['我给我妈借了个女儿', '1'], 'AI 网页 Markdown 标题不能因外部 HTML 含 data-pm-slice/img 而丢失')
+
+    // (b) 外部网页用 role="heading" 或大字号加粗 <p>/<div> 模拟标题 → 自动转为真实标题，保留侧栏大纲
+    await editor.evaluate((el) => {
+      el.editor.commands.setContent('<p></p>', true)
+      el.editor.commands.setTextSelection(1)
+    })
+    await dispatchPaste({
+      text: '卷首标题\n普通正文\n1\n加粗段落',
+      html: '<div role="heading" aria-level="1">卷首标题</div><p>普通正文</p><p style="font-size: 24px; font-weight: 700;">1</p><p style="font-weight: bold;">加粗段落</p>',
+    })
+    const fakeHeadingRes = await editor.evaluate((el) => ({
+      h1s: Array.from(el.querySelectorAll('h1')).map((node) => node.textContent),
+      strongs: Array.from(el.querySelectorAll('strong')).map((node) => node.textContent),
+    }))
+    assert.deepEqual(fakeHeadingRes.h1s, ['卷首标题', '1'])
+    assert.deepEqual(fakeHeadingRes.strongs, ['加粗段落'])
+
     // 6. 代码块内保护：粘贴带 `# 注释` 的 Python 代码绝不能误判成 <h1>；复制代码绝不包反引号围栏
     await editor.evaluate((el) => {
       el.editor.commands.setContent('<pre><code class="language-python">x = 1</code></pre>', true)

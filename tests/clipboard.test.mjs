@@ -52,7 +52,14 @@ test('shouldPreferMarkdownPaste 保留源码 Markdown 识别，同时不误杀 T
   )
   assert.equal(isInternalTdocsHtml('<span data-tdocs-clipboard="1" data-tdocs-inline="1">字</span>'), true)
 
-  // Word / 网页已渲染的富文本（已有语义块标签）→ 不因纯文本含 1. 或 - 而丢弃富文本样式
+  // 外部 ProseMirror 网页（仅含 data-pm-slice，无 data-tdocs-clipboard）绝不误判为 TDocs 内部
+  assert.equal(isInternalTdocsHtml('<p data-pm-slice="1 1 []">外部网页文字</p>'), false)
+  assert.equal(
+    shouldPreferMarkdownPaste('# 我给我妈借了个女儿\n\n正文\n\n# 1\n\n第一段', '<div data-pm-slice="1 1 []"><img src="avatar.png"><p>我给我妈借了个女儿</p></div>'),
+    true,
+  )
+
+  // Word / 网页已渲染的富文本（已有对应语义块标签）→ 不因纯文本含 1. 或 - 而丢弃富文本样式
   assert.equal(
     shouldPreferMarkdownPaste('1. 重点条目\n2. 第二条', '<ol><li><strong>重点条目</strong></li><li>第二条</li></ol>'),
     false,

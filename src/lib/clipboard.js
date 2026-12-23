@@ -30,10 +30,9 @@ export function isSingleHttpUrl(text) {
   return /^https?:\/\/[^\s<>"{}|\\^`[\]]+$/i.test(trimmed)
 }
 
-/** 判断 HTML 是否来自 TDocs 自身复制（内部无损粘贴快速通道）。 */
+/** 判断 HTML 是否来自 TDocs 自身复制（只认 TDocs 专属标记，绝不误把外部 ProseMirror 网页的 data-pm-slice 当成内部复制）。 */
 export function isInternalTdocsHtml(html) {
-  const str = String(html || '')
-  return str.includes(`${TDOCS_CLIPBOARD_ATTR}=`) || str.includes('data-pm-slice=')
+  return String(html || '').includes(`${TDOCS_CLIPBOARD_ATTR}=`)
 }
 
 /** 判断粘贴是否仅包含图片（例如从微信/浏览器/预览复制图片，同时附带空 HTML 或仅含 <img>）。 */
@@ -462,11 +461,22 @@ export function cleanPastedHtml(rawHtml) {
     }
   }
 
-  // 3. 清理外部样式污染（默认黑/灰字色、白底块、网页杂乱字体与常规正文字号），保留真正有意义的彩色/高亮/对齐
+  // 2.5 将网页/AI 对话框常用的 ARIA 语义标题（role="heading"）与大字号加粗单行标题段规整为真实 <h1>-<h6>
+  for (const el of [...doc.body.querySelectorAll('[role="heading"]')]) {
+    const tag = el.tagName.toLowerCase()
+    if (/^h[1-6]$/.test(tag)) continue
+    const level = Math.max(1, Math.min(6, Number(el.getAttribute('aria-level')) || 2))
+    const heading = doc.createElement(`h${level}`)
+    heading.append(...el.childNodes)
+    el.replaceWith(heading)
+  }
+
+  // 3. 清理外部样式污染（默认黑/灰字色、白底块、网页杂乱字体与常规正文字号），保留真正有意义的彩色/高亮/对齐/粗体与大字号标题
   for (const el of [...doc.body.querySelectorAll('*')]) {
     const tag = el.tagName.toLowerCase()
     if (el.hasAttribute('class')) el.removeAttribute('class')
     if (el.hasAttribute('id')) el.removeAttribute('id')
+    if (el.hasAttribute('data-pm-slice')) el.removeAttribute('data-pm-slice')
 
     if (el.hasAttribute('style')) {
       const keep = []
@@ -491,7 +501,35 @@ export function cleanPastedHtml(rawHtml) {
         }
       }
       const fw = (el.style.fontWeight || '').trim().toLowerCase()
-      if ((fw === 'bold' || Number(fw) >= 600) && tag === 'span') {
+      const isBoldStyle = fw === 'bold' || fw === 'bolder' || Number(fw) >= 600
+      const fsMatch = /^([\d.]+)\s*(px|pt|rem|em)$/i.exec((el.style.fontSize || '').trim())
+      const fontSizePx = fsMatch
+        ? Number(fsMatch[1]) * ({ px: 1, pt: 1.333, rem: 16, em: 16 }[fsMatch[2].toLowerCase()] || 1)
+        : 0
+      const elText = normalizeTextChars(el.textContent || '').trim()
+      const hasWholeBoldChild = !isBoldStyle
+        && el.children.length === 1
+        && /^(?:b|strong)$/i.test(el.firstElementChild.tagName)
+        && normalizeTextChars(el.firstElementChild.textContent || '').trim() === elText
+
+      // 若网页用大号加粗的独立短行 <p>/<div> 模拟标题（如 ≥20px 且加粗、无子块），转为真实 <h1>/<h2>
+      const isFakeHeadingBlock = (tag === 'p' || tag === 'div')
+        && !el.closest('table, li, blockquote, pre')
+        && !el.querySelector('p, div, h1, h2, h3, h4, h5, h6, ul, ol, table, blockquote, pre, br')
+        && fontSizePx >= 20
+        && (isBoldStyle || hasWholeBoldChild)
+        && elText.length > 0
+        && elText.length <= 60
+
+      if (isFakeHeadingBlock) {
+        const heading = doc.createElement(fontSizePx >= 24 ? 'h1' : 'h2')
+        if (keep.length) heading.setAttribute('style', keep.join('; '))
+        heading.append(...el.childNodes)
+        el.replaceWith(heading)
+        continue
+      }
+
+      if (isBoldStyle && (tag === 'span' || tag === 'p' || tag === 'div') && !el.querySelector('p, div, h1, h2, h3, h4, h5, h6, ul, ol, table, blockquote, pre')) {
         const strong = doc.createElement('strong')
         strong.append(...el.childNodes)
         el.append(strong)

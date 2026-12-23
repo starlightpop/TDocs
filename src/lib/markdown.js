@@ -64,16 +64,26 @@ export function looksLikeMarkdown(text) {
 
 /**
  * 剪贴板经常同时提供 text/plain 与 text/html。
- * - TDocs 内部复制（带 data-tdocs-clipboard / data-pm-slice）绝不走 Markdown，保证内部样式 100% 无损；
- * - 若 HTML 已包含真实的渲染后语义块（如 Word/网页/飞书的标题、列表、表格、引用、代码块），优先保留富文本，避免误把普通含 `1. ` 或 `- ` 的富文本降级成无样式 Markdown；
- * - 若 HTML 只是无语义容器（如 VS Code/GitHub/网页源码里的 <div># 标题</div> 或 <span>**重点**</span>），则按 Markdown 解析。
+ * - TDocs 内部复制（带 data-tdocs-clipboard）绝不走 Markdown，保证内部样式 100% 无损；
+ * - 若纯文本显式包含 Markdown 标题（# 标题）或围栏代码块（```），而 HTML 里并没有对应的 <h1-6> / <pre> 标签，
+ *   说明 HTML 未把这些 Markdown 渲染出来（如 AI 对话框 / 网页源码 / ProseMirror 网页壳），必须优先按 Markdown 解析；
+ * - 若 HTML 已真正渲染了对应语义块（如 Word/网页/飞书里已有 <h1>/<ul>/<ol>/<table>），则保留富文本，避免误伤。
  */
 export function shouldPreferMarkdownPaste(text, html = '') {
   const value = String(text || '')
   if (!looksLikeMarkdown(value)) return false
   const rawHtml = String(html || '')
   if (!rawHtml.trim()) return true
-  if (rawHtml.includes('data-tdocs-clipboard=') || rawHtml.includes('data-pm-slice=')) return false
+  if (rawHtml.includes('data-tdocs-clipboard=')) return false
+
+  const lines = value.replace(/\r/g, '').split('\n')
+  const hasMdHeading = lines.some((line) => /^\s{0,3}#{1,6}\s+\S/.test(line))
+  const hasMdFence = lines.some((line) => /^\s{0,3}(?:```|~~~)/.test(line))
+
+  // 纯文本明确写了 # 标题但 HTML 里没有任何 <h1-6>：优先走 Markdown，避免丢失全部标题
+  if (hasMdHeading && !/<h[1-6]\b/i.test(rawHtml)) return true
+  // 纯文本明确写了围栏代码块但 HTML 里没有 <pre>：优先走 Markdown
+  if (hasMdFence && !/<pre\b/i.test(rawHtml)) return true
 
   // HTML 已经具备渲染后的块级富文本语义（如 Word / 网页 / 飞书 / 公众号）时，绝不粗暴丢弃富文本
   const semanticBlockHtml = /<(?:h[1-6]|ul|ol|li|blockquote|table|thead|tbody|tr|td|th|img)\b/i
